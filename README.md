@@ -1,6 +1,6 @@
 # Gen5W Climate Mini
 
-> **v1.0.1 · Gen5W · NEMESIS**
+> **v1.0.2 · Gen5W · NEMESIS**
 
 [최신 버전 다운로드 / Download Latest Release](https://github.com/yong1045-code/gen5w-climate-mini/releases/latest)
 
