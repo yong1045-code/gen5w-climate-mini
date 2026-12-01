@@ -1,0 +1,2056 @@
+name: Climate Mini v2.0 official release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate automatic release authorization
+        if: github.repository == 'yong1045-code/gen5w-climate-mini' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.CM_RELEASE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::Configure CM_RELEASE_TOKEN in repository Actions secrets (Contents and Workflows: read and write).'
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.sha' >/dev/null
+          echo 'Release token can access the exact build commit.'
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Retrieve immutable v1.0.2 source and original CI checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 'https://raw.githubusercontent.com/yong1045-code/gen5w-climate-mini/v1.0.2/.github/workflows/build-v102-RELEASE.yml' -o /tmp/climate-base.yml
+          test "$(git hash-object /tmp/climate-base.yml)" = 'e6060f2b66e0ef6fd6751eb919f393cde90604fd'
+          python3 - <<'PYCODE'
+          import base64,io,re,zipfile,textwrap
+          from pathlib import Path
+          s=Path('/tmp/climate-base.yml').read_text()
+          data=re.search(r'data = """([\s\S]*?)"""',s).group(1)
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(data))) as z:
+              for n in z.namelist():
+                  p=Path(n)
+                  assert not p.is_absolute() and '..' not in p.parts
+                  if not n.endswith('/'):
+                      p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(z.read(n))
+          # Copy only known build/check shell bodies. Never execute the release publishing step.
+          for name,out in [('Use preinstalled Android SDK (without setup-android action)','sdk'),('Validate fixed certificate and configure signing','sign'),('Static regression checks','static'),('Replay NAV visual, USB, training and multi-reference regression assertions','regression'),('Compile fixed-signed APK','compile')]:
+              marker='      - name: '+name+'\n'
+              step=s.split(marker,1)[1].split('\n      - name:',1)[0]
+              script=textwrap.dedent(step.split('        run: |\n',1)[1])
+              if out=='static':script=script.replace('versionCode 62','versionCode 84').replace("versionName '1.0.2'","versionName '2.0'")
+              if out=='static':
+                  script=script.replace("assert 'Math.min(dp(610), availableWidth)' in settings and 'Math.min(dp(260), availableWidth)' in settings","assert 'settingsColumns' in settings and 'dp(260)' in settings")
+              Path('/tmp/comfort-'+out+'.sh').write_text(script)
+          PYCODE
+      - name: Apply COMFORT RC03 changes to release sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/src/main/java/io/github/gen5w/climatemini/ComfortSignals.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+
+          import android.content.Context;
+          import android.os.IBinder;
+          import java.lang.reflect.Method;
+          import java.util.Locale;
+
+          /** RC03: named OEM interfaces only. No raw Binder transaction IDs or CAN writes. */
+          final class ComfortSignals {
+              static final int UNKNOWN=-1;
+              private static volatile int air=-1, quality=-1;
+              private static volatile String airTrace="not received", lastAirTrace="", lastSeatTrace="";
+              private static final String[] AIR_GET={"getAirCleaningOnOff","getAirCleaningDisp","getAirCleaningStatus","getAirCleaningValue","getAirCleanOnOff","getAirCleanerOnOff","getAirPurificationOnOff","isAirCleaningOn","isAirCleanerOn","isAirPurificationOn"};
+              private static final String[] QUALITY_GET={"getAirQualityLevel","getAirQualityGrade","getAirQuality","getIndoorAirQualityLevel","getDustLevel","getFineDustLevel","getFineDustGrade","getAirCleaningLevel","getAirCleanerLevel","getAirCleaningStepColor"};
+              static void resetAir(){air=-1;quality=-1;airTrace="not received";lastAirTrace="";}
+              static int air(){return air;}
+              static int quality(){return quality;}
+              static String trace(){return airTrace;}
+              static Object named(Context c,String key,String fallback,String stub) throws Exception {
+                  try {
+                      Class<?> vm=Class.forName("com.hkmc.VehicleInfoManager");
+                      Object mgr=vm.getMethod("getInstance",Context.class).invoke(null,c);
+                      Object k;
+                      try{k=vm.getField(key).get(null);}catch(Throwable e){k=Class.forName("com.hkmc.Service").getField(key).get(null);}
+                      Object svc=vm.getMethod("getService",String.class).invoke(mgr,k);
+                      if(svc!=null)return svc;
+                  }catch(Throwable ignored){}
+                  return direct(key,fallback,stub);
+              }
+              static Object direct(String key,String fallback,String stub) throws Exception {
+                  String name=fallback;
+                  try{name=(String)Class.forName("com.hkmc.Service").getField(key).get(null);}catch(Throwable ignored){}
+                  IBinder b=(IBinder)Class.forName("android.os.ServiceManager").getMethod("getService",String.class).invoke(null,name);
+                  if(b==null)throw new IllegalStateException("missing "+name);
+                  return Class.forName(stub).getMethod("asInterface",IBinder.class).invoke(null,b);
+              }
+              private static Object get(Object svc,String name){try{return svc.getClass().getMethod(name).invoke(svc);}catch(Throwable e){return null;}}
+              private static int integer(Object v){if(v instanceof Boolean)return (Boolean)v?1:0;if(v instanceof Number){double d=((Number)v).doubleValue();return d==Math.rint(d)&&d>=0&&d<=Integer.MAX_VALUE?(int)d:-1;}return -1;}
+              private static int binary(Object v){int n=integer(v);return n==0||n==1?n:-1;}
+              private static int grade(Object v){
+                  if(v==null)return -1;
+                  String s=v.toString().toUpperCase(Locale.US).replace(' ','_');
+                  if(s.equals("VERY_BAD")||s.equals("VERY_POOR"))return 4;
+                  if(s.equals("BAD")||s.equals("POOR"))return 3;
+                  if(s.equals("NORMAL")||s.equals("FAIR")||s.equals("MODERATE"))return 2;
+                  if(s.equals("GOOD"))return 1;
+                  // The numeric encoding is not established for KOR V039. Report raw values, not a fabricated grade.
+                  return -1;
+              }
+              private static boolean diagnosticGetter(Method m){
+                  String n=m.getName().toLowerCase(Locale.US);
+                  return m.getParameterTypes().length==0&&(n.startsWith("get")||n.startsWith("is"))&&
+                    (n.contains("dust")||n.contains("airclean")||n.contains("airquality")||n.contains("airpurif")||n.contains("pm25")||n.contains("pm2_5")||n.contains("pollut"));
+              }
+              static void observeAir(Context c,Object status){
+                  if(status==null||!MiniLayout.enabled(c,5))return;
+                  int a=-1,q=-1;
+                  StringBuilder trace=new StringBuilder();
+                  for(Method m:status.getClass().getMethods())if(diagnosticGetter(m)){
+                      Object v=get(status,m.getName());trace.append(m.getName()).append('=').append(String.valueOf(v)).append(' ');
+                  }
+                  for(String n:AIR_GET){int x=binary(get(status,n));if(x>=0){a=x;break;}}
+                  for(String n:QUALITY_GET){int x=grade(get(status,n));if(x>=0){q=x;break;}}
+                  air=a;quality=q;airTrace=trace.length()==0?"no named air getters":trace.toString();
+                  if(!airTrace.equals(lastAirTrace)){lastAirTrace=airTrace;NavDiagnostics.record(c,"COMFORT DATC "+airTrace+" decodedAir="+a+" grade="+q);}
+              }
+              static void probeAir(Context c){
+                  // The current factory DATC manager can expose additional named zero-argument getters.
+                  try{
+                      Object svc=named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub");
+                      int a=-1,q=-1;StringBuilder b=new StringBuilder();
+                      for(String n:AIR_GET){Object v=get(svc,n);if(v!=null){b.append(n).append('=').append(v).append(' ');if(a<0)a=binary(v);}}
+                      for(String n:QUALITY_GET){Object v=get(svc,n);if(v!=null){b.append(n).append('=').append(v).append(' ');if(q<0)q=grade(v);}}
+                      // Candidate status IDs are read-only diagnostics, not confirmed as an on/off getter.
+                      for(String method:new String[]{"getVRClimateStatus","getClimateInfo"})try{Object raw=svc.getClass().getMethod(method,int.class).invoke(svc,7);b.append(method).append("(7)=").append(raw).append(' ');}catch(Throwable ignored){}
+                      if(a>=0)air=a;if(q>=0)quality=q;
+                      if(b.length()>0&&!b.toString().equals(lastManagerTrace)){lastManagerTrace=b.toString();NavDiagnostics.record(c,"COMFORT DATC_MANAGER "+b);}
+                  }catch(Throwable ignored){}
+              }
+              private static String lastManagerTrace="";
+              /** Control 0x07 is recovered from Gen5W DATCService; value 0/1 is an experimental candidate. */
+              static boolean toggleAir(Context c){
+                  int before=air;if(before<0||new VehicleClimate(c).read().climateOn!=1)return false;
+                  try{
+                      Object svc=named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub");
+                      try{Object supported=svc.getClass().getMethod("supportFrontClimateControl").invoke(svc);if(Boolean.FALSE.equals(supported))return false;}catch(NoSuchMethodException ignored){}
+                      svc.getClass().getMethod("setFrontClimateControl",int.class,int.class).invoke(svc,7,1-before);
+                      NavDiagnostics.record(c,"COMFORT AIR request id=7 value="+(1-before)+" (await OEM state)");return true;
+                  }catch(Throwable t){NavDiagnostics.record(c,"COMFORT AIR error "+t.getClass().getSimpleName());return false;}
+              }
+              static final class Seats {
+                  final int left,right,leftOpt,rightOpt;
+                  Seats(int l,int r,int lo,int ro){left=l;right=r;leftOpt=lo;rightOpt=ro;}
+                  int raw(int id){return id%2==0?left:right;}
+                  int opt(int id){return id%2==0?leftOpt:rightOpt;}
+                  int level(int id){return SeatCycle.level(raw(id),id<2);}
+                  boolean supports(int id){return SeatCycle.supports(opt(id),id<2);}
+              }
+              static synchronized Seats readSeats(Context c){
+                  int l=-1,r=-1,lo=-1,ro=-1;
+                  try{
+                      Object svc=named(c,"USM_SERVICE","com.hkmc.micom.usm","com.hkmc.usm.IUSMService$Stub");
+                      l=integer(get(svc,"getFrontSeatHeat_DrvState"));r=integer(get(svc,"getFrontSeatHeat_AstState"));lo=integer(get(svc,"getFrontSeatHeat_DrvOption"));ro=integer(get(svc,"getFrontSeatHeat_AstOption"));
+                      if(l<0||r<0||lo<0||ro<0){Object p=direct("USM_SERVICE","com.hkmc.micom.usm","com.hkmc.usm.IUSMService$Stub");if(l<0)l=integer(get(p,"getFrontSeatHeat_DrvState"));if(r<0)r=integer(get(p,"getFrontSeatHeat_AstState"));if(lo<0)lo=integer(get(p,"getFrontSeatHeat_DrvOption"));if(ro<0)ro=integer(get(p,"getFrontSeatHeat_AstOption"));}
+                  }catch(Throwable ignored){}
+                  String line="left="+l+" right="+r+" leftOption="+lo+" rightOption="+ro;
+                  if(!line.equals(lastSeatTrace)){lastSeatTrace=line;NavDiagnostics.record(c,"COMFORT USM "+line);}
+                  return new Seats(l,r,lo,ro);
+              }
+              static synchronized boolean seatTap(Context c,int id){
+                  Seats s=readSeats(c);int next=SeatCycle.next(s.raw(id),s.opt(id),id<2);
+                  if(next<0)return false;
+                  String method=id%2==0?"setFrontSeatHeatDrvStep":"setFrontSeatHeatAstStep";
+                  // KOR LHD only; driver=left and passenger=right. Use named setter, never raw transaction fallback.
+                  try{
+                      Object svc=named(c,"USM_SERVICE","com.hkmc.micom.usm","com.hkmc.usm.IUSMService$Stub");Method m;
+                      try{m=svc.getClass().getMethod(method,int.class);}catch(NoSuchMethodException e){svc=direct("USM_SERVICE","com.hkmc.micom.usm","com.hkmc.usm.IUSMService$Stub");m=svc.getClass().getMethod(method,int.class);}
+                      m.invoke(svc,next);NavDiagnostics.record(c,"COMFORT USM request "+method+"("+next+") from="+s.raw(id));return true;
+                  }catch(Throwable t){NavDiagnostics.record(c,"COMFORT USM write error "+method+" "+t.getClass().getSimpleName());return false;}
+              }
+          }
+          JAVA
+          cat > app/src/main/java/io/github/gen5w/climatemini/SeatCycle.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class SeatCycle {
+              static boolean supports(int opt,boolean heat){return heat?(opt==1||opt==2||opt==5||opt==6):(opt>=3&&opt<=6);}
+              static int level(int raw,boolean heat){if(raw<2||raw>8)return -1;return heat?(raw>=6?raw-5:0):(raw>=3&&raw<=5?raw-2:0);}
+              static int next(int raw,int opt,boolean heat){if(raw<2||raw>8||!supports(opt,heat))return -1;int[] a=heat?(opt%2==0?new int[]{8,7,6,2}:new int[]{8,6,2}):(opt%2==0?new int[]{5,4,3,2}:new int[]{5,3,2});for(int i=0;i<a.length;i++)if(a[i]==raw)return a[(i+1)%a.length];return a[0];}
+          }
+          JAVA
+          cat > app/src/main/java/io/github/gen5w/climatemini/SeatWidget.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          /** Separate 76px overlay; its location, selection and order are independent. */
+          final class SeatWidget {
+              static final String[] NAMES={"L HEAT","R HEAT","L VENT","R VENT"};
+              static SharedPreferences prefs(Context c){return MiniLayout.prefs(c);}
+              static boolean enabled(Context c){return prefs(c).getBoolean("seat_widget_enabled",false);}
+              static boolean selected(Context c,int id){return prefs(c).getBoolean("seat_button_"+id,true);}
+              static List<Integer> order(Context c){List<Integer> a=new ArrayList<>();for(String s:prefs(c).getString("seat_order","0,1,2,3").split(","))try{int i=Integer.parseInt(s);if(i>=0&&i<4&&!a.contains(i))a.add(i);}catch(Exception ignored){}for(int i=0;i<4;i++)if(!a.contains(i))a.add(i);return a;}
+              static void move(Context c,int id,int target){List<Integer>a=order(c);int p=a.indexOf(id),q=a.indexOf(target);if(p<0||q<0||p==q)return;a.remove(p);a.add(q,id);StringBuilder b=new StringBuilder();for(int x:a){if(b.length()>0)b.append(',');b.append(x);}prefs(c).edit().putString("seat_order",b.toString()).apply();}
+              private final Context c;private final WindowManager wm;private final int sw,sh,type,flags;private final Handler ui=new Handler();
+              private LinearLayout root;private WindowManager.LayoutParams lp;private Tile[] tiles=new Tile[4];private String layout="";
+              private ComfortSignals.Seats state=new ComfortSignals.Seats(-1,-1,-1,-1);
+              private boolean allowed,closed,busy,down,drag,cancelled;private float x0,y0;private int px,py;private int downId=-1;
+              private final Runnable hold=()->{if(down&&!cancelled&&allowed)drag=true;};
+              SeatWidget(Context c,WindowManager wm,int sw,int sh,int type,int flags){this.c=c;this.wm=wm;this.sw=sw;this.sh=sh;this.type=type;this.flags=flags;}
+              private static GradientDrawable bg(int fill,int line,int radius){GradientDrawable d=new GradientDrawable();d.setColor(fill);d.setStroke(1,line);d.setCornerRadius(radius);return d;}
+              private static int clamp(int n,int max){return Math.max(0,Math.min(n,Math.max(0,max)));}
+              private String snapshot(){String s=order(c).toString();for(int i=0;i<4;i++)s+=selected(c,i);return s;}
+              void gate(boolean map){if(closed)return;allowed=map&&enabled(c);if(!allowed){hide();return;}String s=snapshot();if(!s.equals(layout)&&!down){hide();layout=s;}if(root==null)create();}
+              private void create(){int n=0;for(int i=0;i<4;i++)if(selected(c,i))n++;if(n==0)return;int width=Math.min(sw-20,10+88*n);root=new LinearLayout(c);root.setOrientation(LinearLayout.HORIZONTAL);root.setGravity(Gravity.CENTER_VERTICAL);root.setPadding(5,5,5,5);root.setBackground(bg(0xf1181b21,0xff444a54,15));
+                  for(int id:order(c))if(selected(c,id)){Tile t=new Tile(c,id);tiles[id]=t;LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,66,1);p.setMargins(2,0,2,0);root.addView(t,p);t.setOnTouchListener((v,e)->touch(e,id));}
+                  lp=new WindowManager.LayoutParams(width,76,type,flags,PixelFormat.TRANSLUCENT);lp.gravity=Gravity.TOP|Gravity.LEFT;lp.x=clamp(prefs(c).getInt("seat_x",sw-width-15),sw-width);lp.y=clamp(prefs(c).getInt("seat_y",85),sh-76);
+                  try{wm.addView(root,lp);render();}catch(RuntimeException ex){root=null;lp=null;NavDiagnostics.record(c,"COMFORT seat overlay failed "+ex.getClass().getSimpleName());}}
+              private void hide(){ui.removeCallbacks(hold);down=drag=false;if(root!=null){try{wm.removeView(root);}catch(RuntimeException ignored){}root=null;lp=null;tiles=new Tile[4];}}
+              void close(){closed=true;hide();}
+              void update(ComfortSignals.Seats s){if(s!=null){state=s;render();}}
+              private void render(){for(int i=0;i<4;i++)if(tiles[i]!=null){tiles[i].level=state.supports(i)?state.level(i):-1;tiles[i].invalidate();}}
+              private boolean touch(MotionEvent e,int id){if(!allowed||root==null)return false;switch(e.getActionMasked()){
+                  case MotionEvent.ACTION_DOWN:down=true;drag=false;cancelled=false;downId=id;x0=e.getRawX();y0=e.getRawY();px=lp.x;py=lp.y;ui.postDelayed(hold,800);return true;
+                  case MotionEvent.ACTION_MOVE:if(!down)return true;float dx=e.getRawX()-x0,dy=e.getRawY()-y0;if(drag){lp.x=clamp(px+Math.round(dx),sw-lp.width);lp.y=clamp(py+Math.round(dy),sh-lp.height);try{wm.updateViewLayout(root,lp);}catch(RuntimeException ignored){}}else if(Math.abs(dx)>18||Math.abs(dy)>18){cancelled=true;ui.removeCallbacks(hold);}return true;
+                  case MotionEvent.ACTION_UP:ui.removeCallbacks(hold);if(down&&drag)prefs(c).edit().putInt("seat_x",lp.x).putInt("seat_y",lp.y).apply();else if(down&&!cancelled&&downId==id)tap(id);down=drag=false;return true;
+                  case MotionEvent.ACTION_CANCEL:ui.removeCallbacks(hold);down=drag=false;return true;default:return true;}}
+              private void tap(int id){if(busy||closed||!allowed)return;busy=true;new Thread(()->{boolean sent=ComfortSignals.seatTap(c,id);try{Thread.sleep(600);}catch(InterruptedException ignored){}ComfortSignals.Seats s=ComfortSignals.readSeats(c);ui.post(()->{busy=false;if(closed)return;update(s);if(!sent)Toast.makeText(c,NAMES[id]+" : 차량 상태 또는 제어 API 미확인",Toast.LENGTH_SHORT).show();});},"comfort-seat-command").start();}
+              static final class Tile extends View {
+                  final int id;int level=-1;final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);Tile(Context c,int i){super(c);id=i;setContentDescription(NAMES[i]);}
+                  protected void onDraw(Canvas c){super.onDraw(c);float w=getWidth(),h=getHeight();boolean heat=id<2,on=level>0;int color=on?(heat?0xffff9960:0xff35b9f3):0xff9199a4;int fill=on?(heat?0xff443125:0xff28333f):0xff292d34;int border=on?(heat?0xffb97545:0xff506d85):0xff444a54;
+                      p.setStyle(Paint.Style.FILL);p.setColor(fill);c.drawRoundRect(new RectF(0,0,w,h),10,10,p);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1);p.setColor(border);c.drawRoundRect(new RectF(.5f,.5f,w-.5f,h-.5f),10,10,p);
+                      c.save();c.translate(w/2f,16);c.scale(.62f,.62f);p.setColor(color);p.setStrokeWidth(3);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);Path seat=new Path();seat.moveTo(-18,-19);seat.quadTo(-24,-21,-22,-13);seat.lineTo(-14,9);seat.quadTo(-12,14,-6,14);seat.lineTo(19,14);seat.quadTo(25,13,22,7);seat.lineTo(-5,7);seat.lineTo(-12,-16);seat.quadTo(-13,-20,-18,-19);seat.close();c.drawPath(seat,p);
+                      if(heat){for(int x=-2;x<=16;x+=9){Path wave=new Path();wave.moveTo(x,4);wave.rQuadTo(-4,-4,0,-8);wave.rQuadTo(4,-4,0,-8);c.drawPath(wave,p);}}
+                      else{c.translate(7,-5);p.setStyle(Paint.Style.FILL);for(int i=0;i<3;i++){Path blade=new Path();blade.moveTo(-2,-2);blade.cubicTo(-10,-9,-4,-18,2,-14);blade.cubicTo(7,-10,5,-5,1,-2);blade.close();c.drawPath(blade,p);c.rotate(120);}c.drawCircle(0,0,2.8f,p);}c.restore();
+                      p.setStyle(Paint.Style.FILL);p.setColor(0xfff0f2f5);p.setTextAlign(Paint.Align.CENTER);p.setTypeface(Typeface.create(Typeface.DEFAULT,Typeface.BOLD));p.setTextSize(11);c.drawText(NAMES[id],w/2f,47,p);for(int j=0;j<3;j++){p.setColor(j<level?color:0xff50565e);float x=w/2-16+j*11;c.drawRoundRect(new RectF(x,53,x+9,57),2,2,p);}if(level<0){p.setColor(0xff9199a4);p.setTextSize(9);c.drawText("?",w-8,11,p);}}
+              }
+          }
+          JAVA
+          cat > app/src/main/java/io/github/gen5w/climatemini/ComfortSettings.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.graphics.Color;
+          import android.view.*;
+          import android.widget.*;
+          final class ComfortSettings {
+           static void add(Activity a,LinearLayout parent){
+            TextView heading=new TextView(a);heading.setText("시트 위젯 설정 (RC03)");heading.setTextColor(Color.WHITE);heading.setTextSize(19);heading.setPadding(0,20,0,8);parent.addView(heading);
+            CheckBox enable=new CheckBox(a);enable.setText("시트 미니바 표시");enable.setTextColor(Color.WHITE);enable.setChecked(SeatWidget.enabled(a));parent.addView(enable);enable.setOnCheckedChangeListener((v,b)->SeatWidget.prefs(a).edit().putBoolean("seat_widget_enabled",b).apply());
+            TextView help=new TextView(a);help.setText("오른쪽 ≡를 길게 눌러 순서를 변경. 시트 위젯을 길게 눌러 위치 이동. 미확인 차량 상태는 ? 표시.");help.setTextColor(0xffc0c9d2);parent.addView(help);
+            LinearLayout rows=new LinearLayout(a);rows.setOrientation(LinearLayout.VERTICAL);parent.addView(rows);render(a,rows);
+            Button reset=new Button(a);reset.setText("시트 버튼 기본 순서 복원");parent.addView(reset);reset.setOnClickListener(v->{SeatWidget.prefs(a).edit().putString("seat_order","0,1,2,3").apply();render(a,rows);});
+           }
+           static void render(Activity a,LinearLayout rows){rows.removeAllViews();for(int id:SeatWidget.order(a)){LinearLayout row=new LinearLayout(a);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);CheckBox cb=new CheckBox(a);cb.setText(SeatWidget.NAMES[id]);cb.setTextColor(Color.WHITE);cb.setChecked(SeatWidget.selected(a,id));row.addView(cb,new LinearLayout.LayoutParams(0,58,1));cb.setOnCheckedChangeListener((v,b)->SeatWidget.prefs(a).edit().putBoolean("seat_button_"+id,b).apply());TextView grip=new TextView(a);grip.setText("≡");grip.setGravity(Gravity.CENTER);grip.setTextSize(25);grip.setTextColor(Color.WHITE);row.addView(grip,new LinearLayout.LayoutParams(76,58));grip.setOnLongClickListener(v->row.startDrag(ClipData.newPlainText("seat",String.valueOf(id)),new View.DragShadowBuilder(row),"seat:"+id,0));row.setOnDragListener((v,e)->{Object local=e.getLocalState();if(!(local instanceof String)||!((String)local).startsWith("seat:"))return false;if(e.getAction()==DragEvent.ACTION_DROP){try{SeatWidget.move(a,Integer.parseInt(((String)local).substring(5)),id);rows.post(()->render(a,rows));}catch(Exception ignored){}}return true;});rows.addView(row);}}
+          }
+          JAVA
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def edit(name,fn):
+           p=base/name;s=p.read_text();p.write_text(fn(s))
+          def rep(s,a,b):
+           assert s.count(a)==1,(a,s.count(a));return s.replace(a,b,1)
+          p=Path('app/build.gradle');s=p.read_text();p.write_text(rep(rep(s,'versionCode 62','versionCode 84'),"versionName '1.0.2'","versionName '2.0'"))
+          def layout(s):
+           s=rep(s,'"핸들열선"};','"핸들열선", "AIR CLEAN"};')
+           s=s.replace('i!=4','i!=4 && i!=5').replace('id<5','id<6').replace('i<5','i<6')
+           s=rep(s,'for(int i=0;i<6;i++) if(!out.contains(i))out.add(i);','if(!out.contains(5))out.add(0,5);\n        for(int i=0;i<6;i++) if(!out.contains(i))out.add(i);')
+           return s
+          edit('MiniLayout.java',layout)
+          def main(s):
+           s=s.replace('i < 5','i < 6')
+           s=rep(s,'reset.setOnClickListener(v -> { MiniLayout.reset(this);renderSettings(); });','''reset.setOnClickListener(v -> { MiniLayout.reset(this);renderSettings(); });
+                  CheckBox climate = new CheckBox(this);climate.setText("공조 위젯 표시");climate.setTextColor(Color.WHITE);climate.setChecked(MiniLayout.prefs(this).getBoolean("climate_widget_enabled",true));content.addView(climate);climate.setOnCheckedChangeListener((v,b)->MiniLayout.prefs(this).edit().putBoolean("climate_widget_enabled",b).apply());
+                  ComfortSettings.add(this,content);''')
+           return s
+          edit('MainActivity.java',main)
+          def overlay(s):
+           s=rep(s,'"STEERING HEAT"};','"STEERING HEAT", "AIR CLEAN"};')
+           s=s.replace('new LinearLayout[5]','new LinearLayout[6]').replace('new TextView[5]','new TextView[6]').replace('new ClimateSymbol[5]','new ClimateSymbol[6]').replace('i<5','i<6').replace('Math.min(454,screenW-20)','Math.min(538,screenW-20)')
+           s=rep(s,'private LinearLayout bar;','private LinearLayout bar;\n    private SeatWidget seatWidget;')
+           s=rep(s,'int nextWheel = MiniLayout.enabled','''if(MiniLayout.enabled(getApplicationContext(),5) && next.climateOn==1) ComfortSignals.probeAir(getApplicationContext()); else ComfortSignals.resetAir();
+                              ComfortSignals.Seats nextSeats=SeatWidget.enabled(getApplicationContext()) ? ComfortSignals.readSeats(getApplicationContext()) : null;
+                              int nextWheel = MiniLayout.enabled''')
+           s=rep(s,'status = next;\n                        updateButtons();','status = next;\n                        if(seatWidget!=null)seatWidget.update(nextSeats);\n                        updateButtons();')
+           s=rep(s,'long timeNow=SystemClock.uptimeMillis();','''if(seatWidget!=null)seatWidget.gate(shouldShow);
+                      boolean showClimate=shouldShow && preferences().getBoolean("climate_widget_enabled",true);
+                      long timeNow=SystemClock.uptimeMillis();''')
+           s=rep(s,'bar.setVisibility(View.VISIBLE);','bar.setVisibility(showClimate?View.VISIBLE:View.GONE);\n                    if(!showClimate)barParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;')
+           s=rep(s,'if (bar.getVisibility() != (mapAllowed ? View.VISIBLE : View.GONE)) {','if (bar.getVisibility() != (showClimate ? View.VISIBLE : View.GONE)) {')
+           s=rep(s,'bar.setVisibility(mapAllowed ? View.VISIBLE : View.GONE);','bar.setVisibility(showClimate ? View.VISIBLE : View.GONE);\n                if(showClimate)barParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE; else barParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;')
+           s=rep(s,'createBar();\n            heatSignal.start','createBar();\n            seatWidget=new SeatWidget(this,windows,screenW,screenH,barParams.type,flags(true));\n            ComfortSignals.resetAir();\n            heatSignal.start')
+           s=rep(s,'@Override protected void onDraw(Canvas canvas) {','''@Override protected void onDraw(Canvas canvas) {
+                      if(kind==5){
+                          canvas.save();canvas.translate(getWidth()/2f,getHeight()/2f);float sc=Math.min(getWidth(),getHeight())/52f;canvas.scale(sc,sc);
+                          pen.setColor(color);pen.setStyle(Paint.Style.FILL);Path tree=new Path();tree.moveTo(0,-23);tree.lineTo(-13,-8);tree.lineTo(-7,-8);tree.lineTo(-20,6);tree.lineTo(-10,6);tree.lineTo(-24,19);tree.lineTo(24,19);tree.lineTo(10,6);tree.lineTo(20,6);tree.lineTo(7,-8);tree.lineTo(13,-8);tree.close();canvas.drawPath(tree,pen);canvas.drawRect(-3,18,3,25,pen);canvas.restore();return;
+                      }''')
+           s=rep(s,'int actual = i==4?wheelState:status.get(i);','''if(i==5){int q=status.climateOn==1?ComfortSignals.quality():-1;int[] colors={GRAY_ACCENT,BLUE_ACCENT,0xff48d078,0xffffac4b,0xffff5055};int color=q>=1&&q<=4?colors[q]:GRAY_ACCENT;
+                          boolean on=status.climateOn==1&&ComfortSignals.air()==1;
+                          int fill=on?(q==1?ON:q==2?0xff1d3d2d:q==3?HEAT_ON:q==4?0xff49262a:ON):OFF;
+                          symbols[i].setTint(color);nameLabels[i].setTextColor(Color.WHITE);buttons[i].setBackground(bg(fill,on?(q<1?0xff506d85:color):BORDER,10));continue;}
+                      int actual = i==4?wheelState:status.get(i);''')
+           s=rep(s,'int initial = index==4?wheelState:status.get(index);','''if(index==5){lastCommandMs=now;commandPending=true;playTap();new Thread(()->{boolean sent=ComfortSignals.toggleAir(getApplicationContext());try{Thread.sleep(600);}catch(InterruptedException ignored){}ComfortSignals.probeAir(getApplicationContext());ui.post(()->{commandPending=false;if(!running)return;updateButtons();if(!sent)Toast.makeText(this,"AIR CLEAN: 상태 또는 API 미확인",Toast.LENGTH_SHORT).show();});},"comfort-air-command").start();return;}
+                  int initial = index==4?wheelState:status.get(index);''')
+           s=rep(s,'running = false;\n        heatSignal.stop();','running = false;\n        if(seatWidget!=null){seatWidget.close();seatWidget=null;}\n        ComfortSignals.resetAir();\n        heatSignal.stop();')
+           return s
+          edit('OverlayService.java',overlay)
+          def datc(s):
+           m=re.search(r'void start\((?:android\.content\.)?(?:final\s+)?Context\s+(\w+)\)',s);assert m,'DATC start context';ctx=m.group(1)
+           return rep(s,'Object status = creator.createFromParcel(data);','Object status = creator.createFromParcel(data);\n                                ComfortSignals.observeAir('+ctx+',status);')
+          edit('DatcHeatStatusMonitor.java',datc)
+          PYCODE
+      - name: Apply RC03 layout, activation and AIR signal fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n): return (base/n).read_text()
+          def write(n,s): (base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1, (a,s.count(a))
+              return s.replace(a,b,1)
+          def span(s,a,b,new):
+              i=s.index(a);j=s.index(b,i);return s[:i]+new+s[j:]
+          # Climate direction and per-direction order. Existing horizontal keys are preserved.
+          s=load('MiniLayout.java')
+          s=s.replace('"핸들열선"','"STEERING HEAT"').replace('i!=4 && i!=5','true')
+          s=s.replace('getString(ORDER,DEFAULT_ORDER)','getString(orderKey(c),DEFAULT_ORDER)').replace('putString(ORDER,','putString(orderKey(c),')
+          s=rep(s,'static SharedPreferences prefs(Context c)', '''static boolean vertical(Context c){return prefs(c).getBoolean("climate_vertical",false);}
+              static boolean climateOn(Context c){return prefs(c).getBoolean("climate_widget_enabled",true);}
+              static boolean anyOn(Context c){return climateOn(c)||SeatWidget.enabled(c);}
+              static String orderKey(Context c){return vertical(c)?"mini_order_vertical":ORDER;}
+              static String posKey(Context c,String k){return vertical(c)?k+"_vertical":k;}
+              static SharedPreferences prefs(Context c)''')
+          s=rep(s,'StringBuilder b=new StringBuilder(prefs(c).getString(orderKey(c),DEFAULT_ORDER));','StringBuilder b=new StringBuilder(vertical(c)?"V|":"H|").append(prefs(c).getString(orderKey(c),DEFAULT_ORDER));')
+          # Explicit order must include AIR, reset order only (button selections survive).
+          s=rep(s,'for(int i=0;i<6;i++)e.putBoolean("button_"+i,true);','')
+          write('MiniLayout.java',s)
+          # Main screen: two equal columns, independent master switch, retain original drag rows/diagnostics.
+          s=load('MainActivity.java')
+          s=s.replace('private LinearLayout settingsRows;','private LinearLayout settingsRows;\n    private android.widget.Switch climateSwitch;\n    private LinearLayout seatSettings;\n    private boolean syncing;')
+          s=span(s,'        Button on = new Button(this);','        setContentView(scroll);', '''        Button off = new Button(this);
+                  off.setText("모든 위젯 끄기"); off.setAllCaps(false);content.addView(off);
+                  status=new TextView(this);status.setTextColor(0xffd1d9e2);status.setTextSize(15);status.setPadding(4,10,4,8);content.addView(status);
+                  LinearLayout settingsColumns=new LinearLayout(this);settingsColumns.setOrientation(LinearLayout.HORIZONTAL);content.addView(settingsColumns);
+                  LinearLayout left=new LinearLayout(this);left.setOrientation(LinearLayout.VERTICAL);left.setPadding(0,0,dp(12),0);settingsColumns.addView(left,new LinearLayout.LayoutParams(0,-2,1));
+                  seatSettings=new LinearLayout(this);seatSettings.setOrientation(LinearLayout.VERTICAL);seatSettings.setPadding(dp(12),0,0,0);settingsColumns.addView(seatSettings,new LinearLayout.LayoutParams(0,-2,1));
+                  TextView heading=new TextView(this);heading.setText("공조 위젯 설정");heading.setTextSize(19);heading.setTextColor(Color.WHITE);left.addView(heading);
+                  climateSwitch=new android.widget.Switch(this);climateSwitch.setText("위젯 사용");climateSwitch.setTextColor(Color.WHITE);climateSwitch.setChecked(MiniLayout.climateOn(this));left.addView(climateSwitch);
+                  climateSwitch.setOnCheckedChangeListener((v,b)->{if(syncing)return;MiniLayout.prefs(this).edit().putBoolean("climate_widget_enabled",b).apply();syncService(true);});
+                  ComfortSettings.direction(this,left,MiniLayout.vertical(this),v->{MiniLayout.prefs(this).edit().putBoolean("climate_vertical",v).apply();renderSettings();});
+                  TextView help=new TextView(this);help.setText("오른쪽 ≡를 길게 눌러 순서를 변경하세요.");help.setTextColor(0xffc0c9d2);help.setTextSize(14);left.addView(help);
+                  settingsRows=new LinearLayout(this);settingsRows.setOrientation(LinearLayout.VERTICAL);left.addView(settingsRows);renderSettings();
+                  Button reset=new Button(this);reset.setText("기본 순서 복원");reset.setAllCaps(false);left.addView(reset,new LinearLayout.LayoutParams(dp(260),dp(50)));reset.setOnClickListener(v->{MiniLayout.reset(this);renderSettings();});
+                  ComfortSettings.add(this,seatSettings,()->syncService(true));
+                  off.setOnClickListener(v->{MiniLayout.prefs(this).edit().putBoolean("climate_widget_enabled",false).putBoolean("seat_widget_enabled",false).apply();refreshSwitches();syncService(false);});
+                  off.setOnLongClickListener(v->{startActivity(new Intent(this,DiagnosticActivity.class));return true;});
+          ''')
+          s=rep(s,'        setContentView(scroll);','        setContentView(scroll);\n        syncService(true);')
+          s=rep(s,'Math.min(dp(610), availableWidth), -2','-1, -2')
+          s=span(s,'    @Override protected void onResume()','\n}', '''    private void refreshSwitches(){syncing=true;climateSwitch.setChecked(MiniLayout.climateOn(this));syncing=false;ComfortSettings.add(this,seatSettings,()->syncService(true));}
+              private void syncService(boolean askPermission){
+                  boolean active=MiniLayout.anyOn(this);
+                  if(!active){MiniLayout.prefs(this).edit().putBoolean("visible",false).apply();stopService(new Intent(this,OverlayService.class));}
+                  else if(Build.VERSION.SDK_INT>=23&&!Settings.canDrawOverlays(this)){
+                      status.setText("다른 앱 위에 표시 권한 필요");if(askPermission)startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())));return;
+                  }else{Intent i=new Intent(this,OverlayService.class);i.setAction(OverlayService.ACTION_SHOW);if(Build.VERSION.SDK_INT>=26)startForegroundService(i);else startService(i);}
+                  status.setText(active?(MiniLayout.climateOn(this)?"공조 ON":"공조 OFF")+" · "+(SeatWidget.enabled(this)?"시트 ON":"시트 OFF"):"모든 위젯 꺼짐");
+              }
+              @Override protected void onResume(){super.onResume();if(status!=null){refreshSwitches();syncService(false);}}
+          ''')
+          write('MainActivity.java',s)
+          s=load('BootReceiver.java');s=rep(s,'if (!p.getBoolean("visible", false)) return;','if (!MiniLayout.anyOn(context)) return;');write('BootReceiver.java',s)
+          # Climate overlay: fixed tile dimensions, distinct horizontal/vertical saved position.
+          s=load('OverlayService.java')
+          s=rep(s,'private String appliedLayout="";','private String appliedLayout="";\n    private boolean appliedVertical;')
+          s=s.replace('if (intent == null && !preferences().getBoolean("visible", false))','if (!MiniLayout.anyOn(this))')
+          # Scope this replacement to ACTION_HIDE; the create failure catch contains the same old statements.
+          s=rep(s,'if (intent != null && ACTION_HIDE.equals(intent.getAction())) {\n            preferences().edit().putBoolean("visible", false).apply();\n            stopSelf();','if (intent != null && ACTION_HIDE.equals(intent.getAction())) {\n            preferences().edit().putBoolean("visible", false).putBoolean("climate_widget_enabled",false).putBoolean("seat_widget_enabled",false).apply();\n            stopSelf();')
+          s=rep(s,'int height = 76;','int height = barHeight();')
+          s=rep(s,'bar.setOrientation(LinearLayout.HORIZONTAL);','bar.setOrientation(MiniLayout.vertical(this)?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);')
+          s=rep(s,'barParams.x = clamp(preferences().getInt("x", (screenW - width) / 2), 0, screenW - width);\n        barParams.y = clamp(preferences().getInt("y", screenH - height - 105), 0, screenH - height);','placeClimate();')
+          s=span(s,'    private int barWidth()','    /** Refresh tile', '''    private int buttonCount(){int n=0;for(int i=0;i<6;i++)if(MiniLayout.enabled(this,i))n++;return Math.max(1,n);}
+              private int barWidth(){return MiniLayout.vertical(this)?98:10+88*buttonCount();}
+              private int barHeight(){return MiniLayout.vertical(this)?10+70*buttonCount():76;}
+              private void placeClimate(){boolean v=MiniLayout.vertical(this);int w=barParams.width,h=barParams.height;
+                  int dx=v?Math.round(screenW*.80f):Math.round(screenW*.493f-w/2f);
+                  int dy=v?Math.round(screenH*.84f)-h:Math.max(0,screenH-h-Math.max(8,Math.round(screenH*.021f)));
+                  barParams.x=clamp(preferences().getInt(MiniLayout.posKey(this,"x"),dx),0,Math.max(0,screenW-w));
+                  barParams.y=clamp(preferences().getInt(MiniLayout.posKey(this,"y"),dy),0,Math.max(0,screenH-h-(v?0:Math.max(8,Math.round(screenH*.021f)))));}
+
+          ''')
+          s=rep(s,'bar.removeAllViews();','boolean vertical=MiniLayout.vertical(this);\n        bar.setOrientation(vertical?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);\n        bar.removeAllViews();')
+          s=rep(s,'(button==4?"STEERING\\nHEAT":names[button]),(button==0||button==4)?9:11','(button==4?"STEERING\\nHEAT":button==5?"AIR\\nCLEAN":names[button]),(button==0||button==4||button==5)?9:11')
+          s=rep(s,'LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,66,1);\n            lp.setMargins(2,0,2,0);','LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(84,66);\n            lp.setMargins(2,vertical?2:0,2,vertical?2:0);')
+          s=span(s,'        if (barParams != null) {\n            int oldWidth','        updateButtons();\n    }', '''        if(barParams!=null){
+                      boolean changed=appliedVertical!=vertical;int oldWidth=barParams.width,oldHeight=barParams.height;
+                      barParams.width=barWidth();barParams.height=barHeight();
+                      if(changed)placeClimate();else if(oldWidth!=barParams.width||oldHeight!=barParams.height){
+                          barParams.x=clamp(barParams.x+(oldWidth-barParams.width)/2,0,Math.max(0,screenW-barParams.width));
+                          barParams.y=clamp(barParams.y+(oldHeight-barParams.height),0,Math.max(0,screenH-barParams.height));}
+                      try{windows.updateViewLayout(bar,barParams);}catch(RuntimeException e){Log.w(TAG,"Could not resize mini bar",e);}
+                  }
+                  appliedVertical=vertical;
+          ''')
+          s=rep(s,'preferences().edit().putInt("x", barParams.x).putInt("y", barParams.y).apply();','preferences().edit().putInt(MiniLayout.posKey(this,"x"),barParams.x).putInt(MiniLayout.posKey(this,"y"),barParams.y).apply();')
+          s=rep(s,'preferences().edit().putBoolean("visible", false).apply();\n                        stopSelf();','preferences().edit().putBoolean("climate_widget_enabled",false).apply();\n                        if(!SeatWidget.enabled(this)){preferences().edit().putBoolean("visible",false).apply();stopSelf();}')
+          # Visibility repair: reconcile flags even on switch changes when nav gate is unchanged.
+          s=rep(s,'if (bar.getVisibility() != (showClimate ? View.VISIBLE : View.GONE)) {','if (bar.getVisibility() != (showClimate ? View.VISIBLE : View.GONE) || ((barParams.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)==0)!=showClimate) {')
+          s=rep(s,'nameLabels[i].setTextColor(Color.WHITE);buttons[i].setBackground','nameLabels[i].setTextColor(on?Color.WHITE:0xffd7d9de);buttons[i].setBackground')
+          s=rep(s,'if(MiniLayout.enabled(getApplicationContext(),5) && next.climateOn==1) ComfortSignals.probeAir(getApplicationContext()); else ComfortSignals.resetAir();','if(MiniLayout.climateOn(getApplicationContext()) && MiniLayout.enabled(getApplicationContext(),5)) ComfortSignals.probeAir(getApplicationContext());')
+          # Do not show unconfirmed command success. Keep the UI based on readback only.
+          s=rep(s,'if(!sent)Toast.makeText(this,"AIR CLEAN: 상태 또는 API 미확인",Toast.LENGTH_SHORT).show();','if(!sent)Toast.makeText(this,"AIR CLEAN: 수동 제어 미확인 · 진단로그 확인",Toast.LENGTH_SHORT).show();')
+          s=rep(s,'boolean sent=ComfortSignals.toggleAir(getApplicationContext());try{Thread.sleep(600);}','int before=ComfortSignals.air();boolean sent=ComfortSignals.toggleAir(getApplicationContext());try{Thread.sleep(600);}')
+          s=rep(s,'ComfortSignals.probeAir(getApplicationContext());ui.post(()->{commandPending=false;','ComfortSignals.probeAir(getApplicationContext());NavDiagnostics.record(getApplicationContext(),"COMFORT AIR readback before="+before+" after="+ComfortSignals.air()+" sent="+sent);ui.post(()->{commandPending=false;')
+          write('OverlayService.java',s)
+          # New seat manager and independent windows; preserve existing tile drawing and command mapping.
+          s=load('SeatWidget.java')
+          start=s.index('    static final class Tile extends View') if '    static final class Tile extends View' in s else s.index('static final class Tile extends View')
+          tile=s[start:s.rfind('}')]
+          write('SeatWidget.java', '''package io.github.gen5w.climatemini;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          final class SeatWidget {
+              static final String[] NAMES={"L HEAT","R HEAT","L VENT","R VENT"};
+              static final int ALL=0, LEFT=1, RIGHT=2;
+              static SharedPreferences prefs(Context c){return MiniLayout.prefs(c);}
+              static boolean enabled(Context c){return prefs(c).getBoolean("seat_widget_enabled",false);}
+              static boolean split(Context c){return prefs(c).getBoolean("seat_split",true);}
+              static boolean panelOn(Context c,int group){return group==ALL||prefs(c).getBoolean("seat_panel_"+group,true);}
+              static boolean vertical(Context c,int group){return prefs(c).getBoolean("seat_vertical_"+group,group!=ALL);}
+              static boolean selected(Context c,int id){return prefs(c).getBoolean("seat_button_"+id,true);}
+              static String key(Context c,int group,String k){return "seat_"+group+"_"+(vertical(c,group)?"v":"h")+"_"+k;}
+              static int[] defaultIds(int group,boolean v){return group==LEFT?(v?new int[]{0,2}:new int[]{2,0}):group==RIGHT?(v?new int[]{1,3}:new int[]{3,1}):(v?new int[]{0,2,1,3}:new int[]{2,0,3,1});}
+              static List<Integer> order(Context c,int group){int[] def=defaultIds(group,vertical(c,group));List<Integer> a=new ArrayList<>();String saved=prefs(c).getString(key(c,group,"order"),group==ALL&&!vertical(c,group)?prefs(c).getString("seat_order",""):"");
+                  for(int side=0;side<2;side++){
+                      for(String s:saved.split(","))try{int i=Integer.parseInt(s);for(int d:def)if(i==d&&i%2==side&&!a.contains(i))a.add(i);}catch(Exception ignored){}
+                      for(int d:def)if(d%2==side&&!a.contains(d))a.add(d);
+                  }return a;}
+              static void move(Context c,int group,int id,int target){if(id%2!=target%2)return;List<Integer>a=order(c,group);int p=a.indexOf(id),q=a.indexOf(target);if(p<0||q<0||p==q)return;a.remove(p);a.add(q,id);StringBuilder b=new StringBuilder();for(int x:a){if(b.length()>0)b.append(',');b.append(x);}prefs(c).edit().putString(key(c,group,"order"),b.toString()).apply();}
+              static void reset(Context c,int group){StringBuilder b=new StringBuilder();for(int id:defaultIds(group,vertical(c,group))){if(b.length()>0)b.append(',');b.append(id);}prefs(c).edit().putString(key(c,group,"order"),b.toString()).apply();}
+              final Context c;final Panel[] panels;boolean closed,busy;final Handler ui=new Handler();ComfortSignals.Seats state=new ComfortSignals.Seats(-1,-1,-1,-1);
+              SeatWidget(Context c,WindowManager wm,int sw,int sh,int type,int flags){this.c=c;panels=new Panel[]{new Panel(wm,sw,sh,type,flags,ALL),new Panel(wm,sw,sh,type,flags,LEFT),new Panel(wm,sw,sh,type,flags,RIGHT)};}
+              void gate(boolean map){if(closed)return;for(Panel p:panels)p.gate(map&&enabled(c)&&(split(c)?p.group!=ALL:p.group==ALL)&&panelOn(c,p.group));}
+              void close(){closed=true;for(Panel p:panels)p.hide();}
+              void update(ComfortSignals.Seats s){if(s!=null){state=s;for(Panel p:panels)p.render();}}
+              static GradientDrawable bg(int fill,int line,int radius){GradientDrawable d=new GradientDrawable();d.setColor(fill);d.setStroke(1,line);d.setCornerRadius(radius);return d;}
+              static int clamp(int n,int max){return Math.max(0,Math.min(n,Math.max(0,max)));}
+              final class Panel {
+                  final WindowManager wm;final int sw,sh,type,flags,group;LinearLayout root;WindowManager.LayoutParams lp;Tile[] tiles=new Tile[4];String layout="";boolean allowed,down,drag,cancelled;float x0,y0;int px,py,downId=-1;
+                  final Runnable hold=()->{if(down&&!cancelled&&allowed)drag=true;};
+                  Panel(WindowManager w,int sw,int sh,int type,int flags,int group){wm=w;this.sw=sw;this.sh=sh;this.type=type;this.flags=flags;this.group=group;}
+                  void gate(boolean show){allowed=show;if(!show){hide();return;}String s=vertical(c,group)+":"+order(c,group);for(int i=0;i<4;i++)s+=selected(c,i);if(!s.equals(layout)&&!down){hide();layout=s;}if(root==null)create();}
+                  void create(){List<Integer> ids=new ArrayList<>();boolean left=false,right=false;for(int id:order(c,group))if(selected(c,id)){ids.add(id);if(id%2==0)left=true;else right=true;}if(ids.isEmpty())return;
+                      boolean v=vertical(c,group),partition=group==ALL&&left&&right;int n=ids.size();int width=v?98:10+88*n+(partition?12:0),height=v?10+70*n+(partition?12:0):76;
+                      root=new LinearLayout(c);root.setOrientation(v?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);root.setGravity(Gravity.CENTER);root.setPadding(5,5,5,5);root.setBackground(bg(0xf1181b21,0xff444a54,15));int prev=-1;
+                      for(int id:ids){if(partition&&prev>=0&&prev%2!=id%2){View line=new View(c);line.setBackgroundColor(0xff777f89);LinearLayout.LayoutParams d=new LinearLayout.LayoutParams(v?54:2,v?2:46);d.setMargins(v?0:5,v?5:0,v?0:5,v?5:0);root.addView(line,d);}prev=id;Tile t=new Tile(c,id);tiles[id]=t;LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(84,66);p.setMargins(2,v?2:0,2,v?2:0);root.addView(t,p);t.setOnTouchListener((view,e)->touch(e,id));}
+                      lp=new WindowManager.LayoutParams(width,height,type,flags,PixelFormat.TRANSLUCENT);lp.gravity=Gravity.TOP|Gravity.LEFT;
+                      int dx=group==RIGHT?sw-width-Math.round(sw*.0078125f):Math.round(sw*.0625f),dy=Math.round(sh*(480f/576f))-height;
+                      lp.x=clamp(prefs(c).getInt(key(c,group,"x"),dx),sw-width);lp.y=clamp(prefs(c).getInt(key(c,group,"y"),dy),sh-height);
+                      try{wm.addView(root,lp);render();}catch(RuntimeException ex){root=null;lp=null;tiles=new Tile[4];NavDiagnostics.record(c,"COMFORT seat overlay failed "+ex.getClass().getSimpleName());}}
+                  void hide(){ui.removeCallbacks(hold);down=drag=false;if(root!=null){try{wm.removeView(root);}catch(RuntimeException ignored){}root=null;lp=null;tiles=new Tile[4];}}
+                  void render(){for(int i=0;i<4;i++)if(tiles[i]!=null){tiles[i].level=state.supports(i)?state.level(i):-1;tiles[i].invalidate();}}
+                  boolean touch(MotionEvent e,int id){if(!allowed||root==null)return false;switch(e.getActionMasked()){
+                      case MotionEvent.ACTION_DOWN:down=true;drag=false;cancelled=false;downId=id;x0=e.getRawX();y0=e.getRawY();px=lp.x;py=lp.y;ui.postDelayed(hold,800);return true;
+                      case MotionEvent.ACTION_MOVE:if(!down)return true;float dx=e.getRawX()-x0,dy=e.getRawY()-y0;if(drag){lp.x=clamp(px+Math.round(dx),sw-lp.width);lp.y=clamp(py+Math.round(dy),sh-lp.height);try{wm.updateViewLayout(root,lp);}catch(RuntimeException ignored){}}else if(Math.abs(dx)>18||Math.abs(dy)>18){cancelled=true;ui.removeCallbacks(hold);}return true;
+                      case MotionEvent.ACTION_UP:ui.removeCallbacks(hold);if(down&&drag)prefs(c).edit().putInt(key(c,group,"x"),lp.x).putInt(key(c,group,"y"),lp.y).apply();else if(down&&!cancelled&&downId==id)tap(id);down=drag=false;return true;
+                      case MotionEvent.ACTION_CANCEL:ui.removeCallbacks(hold);down=drag=false;return true;default:return true;}}
+              }
+              void tap(int id){if(busy||closed)return;busy=true;new Thread(()->{boolean sent=ComfortSignals.seatTap(c,id);try{Thread.sleep(600);}catch(InterruptedException ignored){}ComfortSignals.Seats s=ComfortSignals.readSeats(c);ui.post(()->{busy=false;if(closed)return;update(s);if(!sent)Toast.makeText(c,NAMES[id]+" : 차량 상태 또는 제어 API 미확인",Toast.LENGTH_SHORT).show();});},"comfort-seat-command").start();}
+          '''+tile+'\n}\n')
+          # Right column settings.
+          write('ComfortSettings.java','''package io.github.gen5w.climatemini;
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.graphics.Color;
+          import android.view.*;
+          import android.widget.*;
+          final class ComfortSettings {
+           interface Choice{void set(boolean value);}
+           static TextView text(Activity a,String s,int size){TextView t=new TextView(a);t.setText(s);t.setTextSize(size);t.setTextColor(Color.WHITE);return t;}
+           static Switch check(Activity a,LinearLayout p,String s,boolean on,Choice cb){Switch v=new Switch(a);v.setText(s);v.setTextColor(Color.WHITE);v.setChecked(on);p.addView(v);v.setOnCheckedChangeListener((x,b)->cb.set(b));return v;}
+           static void direction(Activity a,LinearLayout p,boolean v,Choice cb){choice(a,p,"가로 배치","세로 배치",v,cb);}
+           static void choice(Activity a,LinearLayout p,String l,String r,boolean right,Choice cb){RadioGroup g=new RadioGroup(a);g.setOrientation(RadioGroup.HORIZONTAL);RadioButton x=new RadioButton(a),y=new RadioButton(a);int xi=View.generateViewId(),yi=View.generateViewId();x.setId(xi);y.setId(yi);x.setText(l);y.setText(r);x.setTextColor(Color.WHITE);y.setTextColor(Color.WHITE);g.addView(x,new RadioGroup.LayoutParams(0,-2,1));g.addView(y,new RadioGroup.LayoutParams(0,-2,1));g.check(right?yi:xi);p.addView(g);g.setOnCheckedChangeListener((v,id)->cb.set(id==yi));}
+           static void add(Activity a,LinearLayout p,Runnable sync){p.removeAllViews();p.addView(text(a,"열선·통풍시트 위젯 설정",19));check(a,p,"위젯 사용",SeatWidget.enabled(a),v->{SeatWidget.prefs(a).edit().putBoolean("seat_widget_enabled",v).apply();sync.run();});
+            choice(a,p,"통합형","좌우 분리형",SeatWidget.split(a),v->{SeatWidget.prefs(a).edit().putBoolean("seat_split",v).apply();p.post(()->add(a,p,sync));});
+            if(SeatWidget.split(a)){panel(a,p,SeatWidget.LEFT,sync);panel(a,p,SeatWidget.RIGHT,sync);}else panel(a,p,SeatWidget.ALL,sync);
+           }
+           static void panel(Activity a,LinearLayout p,int group,Runnable sync){LinearLayout section=new LinearLayout(a);section.setOrientation(LinearLayout.VERTICAL);section.setPadding(0,8,0,8);p.addView(section);if(group!=SeatWidget.ALL)check(a,section,group==SeatWidget.LEFT?"운전석 위젯 사용":"조수석 위젯 사용",SeatWidget.panelOn(a,group),v->SeatWidget.prefs(a).edit().putBoolean("seat_panel_"+group,v).apply());
+            LinearLayout rows=new LinearLayout(a);rows.setOrientation(LinearLayout.VERTICAL);direction(a,section,SeatWidget.vertical(a,group),v->{SeatWidget.prefs(a).edit().putBoolean("seat_vertical_"+group,v).apply();render(a,rows,group);});section.addView(rows);render(a,rows,group);
+            Button reset=new Button(a);reset.setAllCaps(false);reset.setText("기본 순서 복원");section.addView(reset,new LinearLayout.LayoutParams(-2,-2));reset.setOnClickListener(v->{SeatWidget.reset(a,group);render(a,rows,group);});}
+           static void render(Activity a,LinearLayout rows,int group){rows.removeAllViews();int prev=-1;for(int id:SeatWidget.order(a,group)){
+            if(prev>=0&&prev%2!=id%2){View divider=new View(a);divider.setBackgroundColor(0xff777f89);rows.addView(divider,new LinearLayout.LayoutParams(-1,2));}prev=id;
+            LinearLayout row=new LinearLayout(a);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);row.setBackgroundColor(0xff303841);LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(-1,-2);rp.bottomMargin=4;
+            CheckBox cb=new CheckBox(a);cb.setText(SeatWidget.NAMES[id]);cb.setTextColor(Color.WHITE);cb.setTextSize(17);cb.setChecked(SeatWidget.selected(a,id));row.addView(cb,new LinearLayout.LayoutParams(0,58,1));cb.setOnCheckedChangeListener((v,b)->SeatWidget.prefs(a).edit().putBoolean("seat_button_"+id,b).apply());
+            TextView grip=text(a,"≡",29);grip.setGravity(Gravity.CENTER);row.addView(grip,new LinearLayout.LayoutParams(76,58));grip.setOnLongClickListener(v->row.startDrag(ClipData.newPlainText("seat",String.valueOf(id)),new View.DragShadowBuilder(row),"seat:"+group+":"+id,0));
+            row.setOnDragListener((v,e)->{Object local=e.getLocalState();String prefix="seat:"+group+":";if(!(local instanceof String)||!((String)local).startsWith(prefix))return false;if(e.getAction()==DragEvent.ACTION_DROP){try{SeatWidget.move(a,group,Integer.parseInt(((String)local).substring(prefix.length())),id);rows.post(()->render(a,rows,group));}catch(Exception ignored){}}return true;});rows.addView(row,rp);
+           }}
+          }
+          ''')
+          # AIR: use the known OEM status listener, broaden named readback, look up symbolic read flags,
+          # and try both the actual manager and actual AIDL proxy. No raw transaction or invented status.
+          s=load('ComfortSignals.java')
+          s=s.replace('"getAirCleaningOnOff",','"getAirCleaningOnOff","getAirCleaningOnOffDisp","getAirCleaningState","getAirCleaningOperationStatus","getAirCleaningOperation","getAirCleaningModeStatus","getAirCleanStatus","getAirCleanerStatus",')
+          s=s.replace('"getAirCleanerLevel","getAirCleaningStepColor"','"getAirCleanerLevel","getAirCleaningStep","getAirPollutionLevel"')
+          s=rep(s,'if(status==null||!MiniLayout.enabled(c,5))return;','if(status==null)return;')
+          s=rep(s,'air=a;quality=q;airTrace=trace.length()==0?', 'if(a>=0)air=a;if(q>=0)quality=q;airTrace=trace.length()==0?')
+          s=span(s,'    static void probeAir(Context c){','    private static String lastManagerTrace', '''    private static boolean airName(String n){String k=n.toLowerCase(Locale.US).replace("_","");return k.contains("airclean")||k.contains("airpurif")||k.contains("airquality")||k.contains("dust")||k.contains("pollut");}
+              private static boolean stateFlag(String n){String k=n.toLowerCase(Locale.US).replace("_","");return (k.contains("airclean")||k.contains("airpurif"))&&(k.contains("onoff")||k.contains("disp")||k.contains("status")||k.contains("state"))&&!k.contains("set")&&!k.contains("req")&&!k.contains("support")&&!k.contains("step")&&!k.contains("color")&&!k.contains("option");}
+              private static final String[] FLAG_CLASSES={"com.hkmc.datc.DATCFlag$DATCConstants","com.hkmc.datc.DATCFlag$DATCControl","com.hkmc.datc.DATCFlag","com.hkmc.datc.DATCConstants"};
+              private static java.util.List<java.lang.reflect.Field> airFields(){java.util.List<java.lang.reflect.Field> a=new java.util.ArrayList<>();for(String cn:FLAG_CLASSES)try{for(java.lang.reflect.Field f:Class.forName(cn).getDeclaredFields())if(java.lang.reflect.Modifier.isStatic(f.getModifiers())&&airName(f.getName())){f.setAccessible(true);a.add(f);}}catch(Throwable ignored){}return a;}
+              private static int probeObject(Object svc,StringBuilder b){if(svc==null)return -1;int a=-1,q=-1;b.append(svc.getClass().getName()).append(' ');
+                  for(Method m:svc.getClass().getMethods())if(diagnosticGetter(m)){Object x=get(svc,m.getName());b.append(m.getName()).append('=').append(x).append(' ');}
+                  for(String n:AIR_GET){Object x=get(svc,n);int z=binary(x);if(z>=0&&a<0)a=z;}
+                  for(String n:QUALITY_GET){int z=grade(get(svc,n));if(z>=0&&q<0)q=z;}
+                  for(java.lang.reflect.Field f:airFields())try{int id=integer(f.get(null));String key=f.getName().toUpperCase(Locale.US);String cls=f.getDeclaringClass().getName();b.append(cls).append('.').append(key).append('=').append(id).append(' ');
+                      boolean readCandidate=key.equals("AIR_PURIFIER")||key.equals("AIR_QUALITY")||key.equals("AUTOAIRCLEANING_USM");
+                      if(id<0||(!stateFlag(f.getName())&&!readCandidate)||cls.contains("DATCControl"))continue;
+                      for(String method:new String[]{"getVRClimateStatus","getClimateInfo"})try{Object raw=svc.getClass().getMethod(method,int.class).invoke(svc,id);b.append(method).append('(').append(f.getName()).append(")=").append(raw).append(' ');int z=binary(raw);if(!readCandidate&&z>=0&&a<0&&method.equals("getVRClimateStatus")&&f.getName().toLowerCase(Locale.US).replace("_","").contains("onoff"))a=z;}catch(Throwable error){b.append(method).append('(').append(key).append(") error=").append(error.getClass().getSimpleName()).append(' ');}
+                  }catch(Throwable ignored){}
+                  // RC03: IDs observed in the user's V039 diagnostic, NOT command IDs or decoded enums.
+                  for(int id:new int[]{42,34,37})for(String method:new String[]{"getVRClimateStatus","getClimateInfo"})try{
+                      Object raw=svc.getClass().getMethod(method,int.class).invoke(svc,id);b.append("RAW_").append(method).append('(').append(id).append(")=").append(raw).append(' ');
+                  }catch(Throwable error){b.append("RAW_").append(method).append('(').append(id).append(")=").append(error.getClass().getSimpleName()).append(' ');}
+                  if(q>=0)quality=q;return a;
+              }
+              static void probeAir(Context c){StringBuilder b=new StringBuilder();int a=-1;
+                  try{a=probeObject(named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub"),b);}catch(Throwable t){b.append("manager:").append(t.getClass().getSimpleName());}
+                  try{int z=probeObject(direct("DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub"),b);if(a<0)a=z;}catch(Throwable t){b.append("proxy:").append(t.getClass().getSimpleName());}
+                  if(a>=0)air=a;String line=b+" decodedAir="+air+" grade="+quality;if(!line.equals(lastManagerTrace)){lastManagerTrace=line;NavDiagnostics.record(c,"COMFORT DATC_MANAGER "+line);}
+              }
+          ''')
+          s=rep(s,'int before=air;if(before<0||new VehicleClimate(c).read().climateOn!=1)return false;','probeAir(c);int before=air;int symbol=-1;try{symbol=integer(get(named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub"),"getAirCleaningSymbolType"));}catch(Throwable ignored){}if(before<0||symbol!=1||new VehicleClimate(c).read().climateOn!=1){NavDiagnostics.record(c,"COMFORT AIR blocked: state="+before+" symbolType="+symbol+" (manual support/state not verified)");return false;}')
+          s=rep(s,'svc.getClass().getMethod("setFrontClimateControl",int.class,int.class).invoke(svc,7,1-before);','''Method setter;try{setter=svc.getClass().getMethod("setFrontClimateControl",int.class,int.class);}catch(NoSuchMethodException e){svc=direct("DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub");setter=svc.getClass().getMethod("setFrontClimateControl",int.class,int.class);}
+                      int control=7;for(java.lang.reflect.Field f:airFields())try{String k=f.getName().toLowerCase(Locale.US).replace("_","");if(f.getDeclaringClass().getName().contains("DATCControl")&&(k.equals("aircleaning")||k.equals("aircleaningset")||k.equals("aircleaningcontrol"))){int value=integer(f.get(null));if(value>=0)control=value;}}catch(Throwable ignored){}
+                      setter.invoke(svc,control,1-before);''')
+          s=s.replace('"COMFORT AIR request id=7 value="','"COMFORT AIR request id="+control+" value="')
+          write('ComfortSignals.java',s)
+          s=load('DatcHeatStatusMonitor.java');s=rep(s,'static void invalidate() { value = -1; observedAt = 0; }','static void invalidate() { value = -1; observedAt = 0; ComfortSignals.resetAir(); }');write('DatcHeatStatusMonitor.java',s)
+          # Assert the exact semantics of the RC03 patch after source extraction.
+          assert 'AIR\\nCLEAN' in load('OverlayService.java')
+          assert 'screenH*.021f' in load('OverlayService.java')
+          assert 'new int[]{42,34,37}' in load('ComfortSignals.java')
+          assert 'symbol!=1' in load('ComfortSignals.java')
+          assert '모든 위젯 끄기' in load('MainActivity.java') and '공조 미니바 실행' not in load('MainActivity.java')
+          assert 'STEERING HEAT' in load('MiniLayout.java')
+          assert 'new LinearLayout.LayoutParams(84,66)' in load('OverlayService.java') and 'new LinearLayout.LayoutParams(84,66)' in load('SeatWidget.java')
+
+          PYCODE
+      - name: Apply RC04 verified OEM AIR, seat readability and install restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n): return (base/n).read_text()
+          def write(n,s): (base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a));return s.replace(a,b,1)
+          # The Korean NEEV V039 stock log 18:42:57 and 18:43:02 directly confirms
+          # setter 7/1 and 7/0; the manager's symbol 4/3 is a separate state encoding.
+          write('AirState.java','''package io.github.gen5w.climatemini;
+          final class AirState {
+              static int fromSymbol(int v){return v==4?1:v==3?0:-1;}
+              static int command(int state){return state==0?1:state==1?0:-1;}
+              static int grade(int v){return v>=1&&v<=4?v:-1;}
+          }
+          ''')
+          s=load('ComfortSignals.java')
+          a=s.index('    static void observeAir(Context c,Object status){')
+          b=s.index('    static final class Seats {',a)
+          s=s[:a]+'''    // The generic climate parcel does not expose the verified symbol getter.
+              // Do not overwrite a fresh manager state with unverified parcel values.
+              static void observeAir(Context c,Object status){}
+              private static String lastManagerTrace="";
+              private static int[] readAir(Object svc){
+                  if(svc==null)return new int[]{-1,-1,-1};
+                  int sym=integer(get(svc,"getAirCleaningSymbolType"));
+                  int color=integer(get(svc,"getAirCleaningStepColor"));
+                  return new int[]{sym,color,Boolean.TRUE.equals(get(svc,"isAirPurifier"))?1:0};
+              }
+              static synchronized void probeAir(Context c){
+                  int[] v={-1,-1,-1};
+                  try{v=readAir(named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub"));}catch(Throwable ignored){}
+                  if(AirState.fromSymbol(v[0])<0||AirState.grade(v[1])<0||v[2]!=1)try{
+                      int[] d=readAir(direct("DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub"));
+                      if(AirState.fromSymbol(d[0])>=0||v[0]<0)v[0]=d[0];if(AirState.grade(d[1])>=0||v[1]<0)v[1]=d[1];if(d[2]==1)v[2]=1;
+                  }catch(Throwable ignored){}
+                  air=v[2]==1?AirState.fromSymbol(v[0]):-1;quality=v[2]==1?AirState.grade(v[1]):-1;
+                  airTrace="symbol="+v[0]+" color="+v[1]+" purifier="+v[2]+" decodedAir="+air+" grade="+quality;
+                  if(!airTrace.equals(lastManagerTrace)){lastManagerTrace=airTrace;NavDiagnostics.record(c,"COMFORT AIR OEM "+airTrace);}
+              }
+              static synchronized boolean toggleAir(Context c){
+                  probeAir(c);int before=air;int value=AirState.command(before);
+                  if(value<0||new VehicleClimate(c).read().climateOn!=1){NavDiagnostics.record(c,"COMFORT AIR blocked: state="+before+" or HVAC OFF");return false;}
+                  try{
+                      Object svc=named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub");
+                      Method setter;try{setter=svc.getClass().getMethod("setFrontClimateControl",int.class,int.class);}catch(NoSuchMethodException e){svc=direct("DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub");setter=svc.getClass().getMethod("setFrontClimateControl",int.class,int.class);}
+                      // Only the verified command ID and values, once per user touch.
+                      setter.invoke(svc,7,value);
+                      NavDiagnostics.record(c,"COMFORT AIR request id=7 value="+value+" (await OEM state)");return true;
+                  }catch(Throwable t){NavDiagnostics.record(c,"COMFORT AIR error "+t.toString());return false;}
+              }
+              '''+s[b:]
+          write('ComfortSignals.java',s)
+          # Font only: match climate label density, stay inside the existing tile and clear the LEDs.
+          s=load('SeatWidget.java')
+          s=rep(s,'p.setColor(0xfff0f2f5);p.setTextAlign(Paint.Align.CENTER);p.setTypeface(Typeface.create(Typeface.DEFAULT,Typeface.BOLD));p.setTextSize(11);c.drawText(NAMES[id],w/2f,47,p);','p.setColor(on?Color.WHITE:0xffd7d9de);p.setTextAlign(Paint.Align.CENTER);p.setTypeface(Typeface.create(Typeface.DEFAULT,Typeface.BOLD));p.setTextSize(Math.max(14f,Math.min(16f,11f*getResources().getDisplayMetrics().scaledDensity)));if(p.measureText(NAMES[id])>w-10)p.setTextSize(p.getTextSize()*(w-10)/p.measureText(NAMES[id]));c.drawText(NAMES[id],w/2f,47,p);')
+          # No new window privilege, no map gate change, no position movement. On the stock
+          # split-open transition only, refresh the existing seat window's same-layer Z-order.
+          s=rep(s,'boolean allowed,down,drag,cancelled;','boolean allowed,down,drag,cancelled,raisedForSplit;')
+          s=rep(s,'if(root==null)create();}','if(root==null)create();if(!SplitOrder.open){raisedForSplit=false;}else if(root!=null&&!down&&!raisedForSplit&&lp.x+lp.width>sw*2/3&&SystemClock.uptimeMillis()-SplitOrder.openedAt>=450){raisedForSplit=true;raiseForSplit();}}')
+          s=rep(s,'void hide(){ui.removeCallbacks(hold);','''void raiseForSplit(){if(root==null||lp==null||!allowed||down)return;
+                      try{wm.removeViewImmediate(root);wm.addView(root,lp);NavDiagnostics.record(c,"COMFORT split seat z-order refreshed group="+group);}
+                      catch(RuntimeException ex){try{wm.removeViewImmediate(root);}catch(RuntimeException ignored){}root=null;lp=null;tiles=new Tile[4];NavDiagnostics.record(c,"COMFORT split seat refresh failed "+ex.getClass().getSimpleName());}}
+                  void hide(){raisedForSplit=false;ui.removeCallbacks(hold);''')
+          write('SeatWidget.java',s)
+          write('SplitOrder.java','''package io.github.gen5w.climatemini;
+          import android.content.Context;
+          import android.os.SystemClock;
+          import java.lang.reflect.Method;
+          final class SplitOrder {
+              static volatile boolean open;static volatile long openedAt;
+              private static Object mgr;private static Method getter;private static long lastPoll;
+              static synchronized void poll(Context c){long now=SystemClock.uptimeMillis();if(now-lastPoll<750)return;lastPoll=now;
+                  try{if(mgr==null){Class<?> k=Class.forName("com.hkmc.split.manager.SplitScreenManager");mgr=k.getMethod("getInstance",Context.class).invoke(null,c);getter=k.getMethod("isSplitScreenOn");}
+                      Object v=getter.invoke(mgr);if(!(v instanceof Boolean))return;boolean next=(Boolean)v;
+                      if(next!=open){openedAt=now;open=next;NavDiagnostics.record(c,"COMFORT split open="+open);}
+                  }catch(Throwable t){mgr=null;getter=null;}}
+          }
+          ''')
+          s=load('OverlayService.java')
+          s=rep(s,'ComfortSignals.Seats nextSeats=SeatWidget.enabled(getApplicationContext()) ?','if(SeatWidget.enabled(getApplicationContext()))SplitOrder.poll(getApplicationContext());\n                    ComfortSignals.Seats nextSeats=SeatWidget.enabled(getApplicationContext()) ?')
+          s=rep(s,'int before=ComfortSignals.air();boolean sent=ComfortSignals.toggleAir(getApplicationContext());try{Thread.sleep(600);}catch(InterruptedException ignored){}ComfortSignals.probeAir(getApplicationContext());','ComfortSignals.probeAir(getApplicationContext());int before=ComfortSignals.air();boolean sent=ComfortSignals.toggleAir(getApplicationContext());if(sent){for(int attempt=0;attempt<5;attempt++){try{Thread.sleep(350);}catch(InterruptedException ignored){}ComfortSignals.probeAir(getApplicationContext());if(ComfortSignals.air()==1-before)break;}}')
+          s=rep(s,'if(!sent)Toast.makeText(this,"AIR CLEAN: 수동 제어 미확인 · 진단로그 확인",Toast.LENGTH_SHORT).show();','if(!sent)Toast.makeText(this,"AIR CLEAN: 공조 ON 및 순정 상태 확인 필요",Toast.LENGTH_SHORT).show();else if(ComfortSignals.air()!=1-before)Toast.makeText(this,"AIR CLEAN: 순정 상태 미변경",Toast.LENGTH_SHORT).show();')
+          write('OverlayService.java',s)
+          s=load('BootReceiver.java')
+          s=rep(s,'if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;','if (intent == null || (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()) && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction()))) return;')
+          write('BootReceiver.java',s)
+          manifest=Path('app/src/main/AndroidManifest.xml');s=manifest.read_text()
+          s=rep(s,'<action android:name="android.intent.action.BOOT_COMPLETED" />','<action android:name="android.intent.action.BOOT_COMPLETED" /><action android:name="android.intent.action.MY_PACKAGE_REPLACED" />')
+          ET.fromstring(s);manifest.write_text(s)
+          assert 'symbol!=1' not in load('ComfortSignals.java') and 'new int[]{42,34,37}' not in load('ComfortSignals.java')
+          assert 'setter.invoke(svc,7,value)' in load('ComfortSignals.java')
+          assert 'Math.max(14f' in load('SeatWidget.java') and 'raiseForSplit' in load('SeatWidget.java')
+          PYCODE
+      - name: Apply RC08 independent OEM air status and shared seat audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a));return s.replace(a,b,1)
+          # color 2/3/4 confirmed on car; 5 remains provisional. Restore verified live symbol control.
+          write('AirState.java', '''package io.github.gen5w.climatemini;
+          final class AirState {
+              static int fromSymbol(int v){return v==4?1:v==3?0:-1;}
+              static int fromOemStatus(int v){return v==1?1:v==2?0:-1;}
+              static int command(int state){return state==0?1:state==1?0:-1;}
+              static int resolve(int purifier,int symbol,int confirmed){return purifier!=1?-1:confirmed==0||confirmed==1?confirmed:fromSymbol(symbol);}
+              static int grade(int v){return v>=2&&v<=5?v-1:-1;}
+              static String colorName(int q){return q==1?"BLUE":q==2?"GREEN":q==3?"ORANGE":q==4?"RED":"UNKNOWN";}
+              static int displayedGrade(int hvac,int q){return hvac==1?q:-1;}
+              static int displayedState(int hvac,int state){return hvac==0?0:hvac==1?state:-1;}
+          }
+          ''')
+          # Observe DATCService and OEM OSD events for independent status; retain fallback when no event is available.
+          # Read-only observation, no speculative CAN writes, no persistent app-side ON latch.
+          write('AirStatusMonitor.java', r'''package io.github.gen5w.climatemini;
+          import android.content.Context;
+          import android.content.BroadcastReceiver;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.os.Bundle;
+          import java.io.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          import java.util.regex.*;
+          final class AirStatusMonitor {
+              private static final Pattern LINE=Pattern.compile("^(\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3})\\s+(\\d+)\\s+\\d+\\s+[VDIWEF]\\s+DATCService\\s*:\\s*(.*)$");
+              private static final Pattern EVENT=Pattern.compile("^NewAirCleaningStatus\\s*:\\s*(\\d+)\\s*$");
+              private static volatile int state=-1, raw=-1;
+              private static volatile boolean active;
+              private static volatile int generation;
+              private static Process child;
+              private static Thread worker;
+              private static Context receiverContext;
+              private static BroadcastReceiver receiver;
+              private static long lastEventAt;
+              private static String source="unknown";
+              static synchronized String source(){return source;}
+              static int state(){return state;}
+              static int raw(){return raw;}
+              static int parseEvent(String text){Matcher m=EVENT.matcher(text);if(!m.matches())return -1;try{return Integer.parseInt(m.group(1));}catch(NumberFormatException e){return -1;}}
+              static synchronized void start(Context context){
+                  if(active)return;active=true;state=raw=-1;source="unknown";lastEventAt=0;final int token=++generation;
+                  final Context c=context.getApplicationContext();
+                  final long started=System.currentTimeMillis();
+                  receiverContext=c;
+                  receiver=new BroadcastReceiver(){@Override public void onReceive(Context context,Intent intent){
+                      if(!valid(token)||!"com.hkmc.intent.action.CLIMATE_OSD".equals(intent.getAction()))return;
+                      Bundle extras=intent.getExtras();if(extras==null)return;
+                      int flag=-1,value=-1;StringBuilder keys=new StringBuilder();
+                      for(String key:extras.keySet()){
+                          Object x=extras.get(key);String n=key.toLowerCase(Locale.US);keys.append(key).append(' ');
+                          if(!(x instanceof Integer))continue;
+                          if(n.equals("flag")||n.equals("extra_flag"))flag=(Integer)x;
+                          if(n.equals("value")||n.equals("extra_value"))value=(Integer)x;
+                      }
+                      if(flag==15&&AirState.fromOemStatus(value)>=0){publish(token,value,System.currentTimeMillis(),"oem_osd");NavDiagnostics.record(c,"COMFORT AIR STATUS OSD flag=15 value="+value+" state="+state());}
+                      else if(flag<0||value<0)NavDiagnostics.record(c,"COMFORT AIR STATUS OSD keys="+keys+" flag="+flag+" value="+value);
+                  }};
+                  try{c.registerReceiver(receiver,new IntentFilter("com.hkmc.intent.action.CLIMATE_OSD"),"android.permission.READ_LOGS",null);NavDiagnostics.record(c,"COMFORT AIR STATUS OSD receiver registered");}
+                  catch(Exception e){receiver=null;receiverContext=null;NavDiagnostics.record(c,"COMFORT AIR STATUS OSD register failed "+e.getClass().getSimpleName());}
+                  NavDiagnostics.record(c,"COMFORT AIR STATUS READ_LOGS="+c.checkCallingOrSelfPermission("android.permission.READ_LOGS"));
+                  worker=new Thread(()->run(c,token,started),"comfort-oem-air-status");worker.setDaemon(true);worker.start();
+              }
+              static synchronized void stop(){active=false;++generation;state=raw=-1;source="unknown";lastEventAt=0;if(receiver!=null&&receiverContext!=null)try{receiverContext.unregisterReceiver(receiver);}catch(Exception ignored){}receiver=null;receiverContext=null;if(child!=null){child.destroy();child=null;}if(worker!=null){worker.interrupt();worker=null;}}
+              private static boolean valid(int t){return active&&generation==t;}
+              private static synchronized void publish(int t,int next,long time,String origin){if(valid(t)&&time>=lastEventAt&&AirState.fromOemStatus(next)>=0){raw=next;state=AirState.fromOemStatus(next);lastEventAt=time;source=origin;}}
+              private static synchronized void invalidateLog(int t){if(valid(t)&&source.equals("oem_datc")){raw=state=-1;source="unknown";lastEventAt=0;}}
+              private static long timestamp(String t,long now){try{
+                  Calendar cal=Calendar.getInstance();cal.setTimeInMillis(now);int year=cal.get(Calendar.YEAR);
+                  SimpleDateFormat f=new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS",Locale.US);f.setLenient(false);
+                  long time=f.parse(year+"-"+t).getTime();if(time>now+86400000L)time=f.parse((year-1)+"-"+t).getTime();return time;
+              }catch(Exception e){return -1;}}
+              private static void run(Context c,int token,long started){
+                  while(valid(token)){
+                      Process p=null;String pid="";long sessionStart=started;
+                      try{
+                          p=new ProcessBuilder("/system/bin/logcat","-b","main","-b","system","-v","threadtime","-s","DATCService:D","*:S").redirectErrorStream(true).start();
+                          synchronized(AirStatusMonitor.class){if(!valid(token)){p.destroy();return;}child=p;}
+                          NavDiagnostics.record(c,"COMFORT AIR STATUS monitor started (live OEM only)");
+                          try(BufferedReader r=new BufferedReader(new InputStreamReader(p.getInputStream()))){String line;while(valid(token)&&(line=r.readLine())!=null){
+                              Matcher m=LINE.matcher(line);if(!m.matches())continue;
+                              long time=timestamp(m.group(1),System.currentTimeMillis());if(time<sessionStart)continue;
+                              String newPid=m.group(2);if(!pid.isEmpty()&&!pid.equals(newPid)){invalidateLog(token);NavDiagnostics.record(c,"COMFORT AIR STATUS OEM process changed");}pid=newPid;
+                              int v=parseEvent(m.group(3));if(v<0)continue;
+                              publish(token,v,time,"oem_datc");NavDiagnostics.record(c,"COMFORT AIR STATUS OEM NewAirCleaningStatus="+v+" state="+state());
+                          }}
+                      }catch(Exception e){if(valid(token))NavDiagnostics.record(c,"COMFORT AIR STATUS monitor error "+e.getClass().getSimpleName());}
+                      finally{if(p!=null)p.destroy();synchronized(AirStatusMonitor.class){if(valid(token)){child=null;invalidateLog(token);}}}
+                      if(!valid(token))return;NavDiagnostics.record(c,"COMFORT AIR STATUS stream ended; state unknown");
+                      try{Thread.sleep(2000);}catch(InterruptedException e){return;}started=System.currentTimeMillis();
+                  }
+              }
+          }
+          ''')
+          s=load('ComfortSignals.java')
+          # Prefer confirmed independent OEM event; retain RC07 direct-read fallback if no event arrives.
+          assert 'air=v[2]==1?AirState.fromSymbol(v[0]):-1;quality=v[2]==1?AirState.grade(v[1]):-1;' in s
+          s=rep(s,'air=v[2]==1?AirState.fromSymbol(v[0]):-1;quality=v[2]==1?AirState.grade(v[1]):-1;','air=AirState.resolve(v[2],v[0],AirStatusMonitor.state());quality=v[2]==1?AirState.grade(v[1]):-1;')
+          s=rep(s,'airTrace="symbol="+v[0]+" color="+v[1]+" purifier="+v[2]+" decodedAir="+air+" grade="+quality;', 'airTrace="symbol="+v[0]+" color="+v[1]+" purifier="+v[2]+" decodedAir="+air+" grade="+quality+" display="+AirState.colorName(quality)+" oemStatus="+AirStatusMonitor.raw()+" source="+(AirStatusMonitor.state()>=0?AirStatusMonitor.source():"symbol_fallback")+" mapping="+(quality==4?"red_unverified":quality>=1?"observed":"unknown");')
+          # Named getter candidates are diagnostic only until verified against independent event values.
+          s=rep(s,'return new int[]{sym,color,Boolean.TRUE.equals(get(svc,"isAirPurifier"))?1:0};','return new int[]{sym,color,Boolean.TRUE.equals(get(svc,"isAirPurifier"))?1:0};')
+          write('ComfortSignals.java',s)
+          s=load('OverlayService.java')
+          s=rep(s,'seatWidget=new SeatWidget(this,windows,screenW,screenH,barParams.type,flags(true));','seatWidget=new SeatWidget(this,windows,screenW,screenH,barParams.type,flags(true),this::playTap);')
+          s=rep(s,'ComfortSignals.resetAir();\n            heatSignal.start','ComfortSignals.resetAir();\n            AirStatusMonitor.start(getApplicationContext());\n            heatSignal.start')
+          s=rep(s,'ComfortSignals.resetAir();\n        heatSignal.stop();','AirStatusMonitor.stop();\n        ComfortSignals.resetAir();\n        heatSignal.stop();')
+          s=rep(s,'int q=status.climateOn==1?ComfortSignals.quality():-1;','int q=AirState.displayedGrade(status.climateOn,ComfortSignals.quality());')
+          s=rep(s,'boolean on=status.climateOn==1&&ComfortSignals.air()==1;','int airState=AirState.displayedState(status.climateOn,ComfortSignals.air());boolean on=airState==1;')
+          s=rep(s,'symbols[i].setTint(color);nameLabels[i].setTextColor(on?Color.WHITE:0xffd7d9de);','symbols[i].setTint(color);nameLabels[i].setText(airState<0?"AIR\\nCLEAN ?":"AIR\\nCLEAN");nameLabels[i].setTextColor(on?Color.WHITE:0xffd7d9de);')
+          s=rep(s,'AIR CLEAN: 공조 ON 및 순정 상태 확인 필요','AIR CLEAN: 공조 상태 또는 순정 신호 확인 필요')
+          write('OverlayService.java',s)
+          # Shared sound runs exactly once for an accepted short tap; no change to seat commands, drag or state refresh.
+          s=load('SeatWidget.java')
+          s=rep(s,'final Context c;final Panel[] panels;','final Context c;final Panel[] panels;final Runnable tapSound;')
+          s=rep(s,'SeatWidget(Context c,WindowManager wm,int sw,int sh,int type,int flags){this.c=c;','SeatWidget(Context c,WindowManager wm,int sw,int sh,int type,int flags,Runnable tapSound){this.c=c;this.tapSound=tapSound;')
+          s=rep(s,'void tap(int id){if(busy||closed)return;busy=true;','void tap(int id){if(busy||closed)return;busy=true;if(tapSound!=null)tapSound.run();')
+          write('SeatWidget.java',s)
+          # Existing OEM/system log diagnostics may already request READ_LOGS; declare it if absent.
+          m=Path('app/src/main/AndroidManifest.xml');s=m.read_text();root=ET.fromstring(s);ns='{http://schemas.android.com/apk/res/android}'
+          if not any(e.get(ns+'name')=='android.permission.READ_LOGS' for e in root.findall('uses-permission')):
+              at=s.index('<application');s=s[:at]+'<uses-permission android:name="android.permission.READ_LOGS" />\n    '+s[at:];ET.fromstring(s);m.write_text(s)
+          assert 'AirState.resolve(v[2],v[0],AirStatusMonitor.state())' in load('ComfortSignals.java')
+          assert 'setter.invoke(svc,7,value)' in load('ComfortSignals.java') and 'new VehicleClimate(c).read().climateOn!=1' in load('ComfortSignals.java')
+          assert 'this::playTap' in load('OverlayService.java') and 'tapSound.run()' in load('SeatWidget.java')
+          assert 'AirState.displayedGrade(status.climateOn,ComfortSignals.quality())' in load('OverlayService.java')
+          print('RC08 patch applied; independent OEM status with live symbol fallback')
+          PYCODE
+      - name: Apply RC09 split layout and active borders
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          # Pure geometry/style policy; no new window permissions or changes to vehicle controls.
+          write('ComfortPresentation.java', '''package io.github.gen5w.climatemini;
+          final class ComfortPresentation {
+              static int stroke(boolean on,int inactive){return on?4:inactive;}
+              static int edge(boolean split,int width){return split?Math.max(0,width*2/3-Math.max(10,width/120)):width;}
+              static int x(boolean split,int width,int panelWidth,int normalX){return Math.max(0,Math.min(normalX,Math.max(0,edge(split,width)-panelWidth)));}
+          }
+          ''')
+          s=load('OverlayService.java')
+          # Air and other climate tiles use the exact same active stroke width and their existing icon accent.
+          s=rep(s,'buttons[i].setBackground(bg(fill,on?(q<1?0xff506d85:color):BORDER,10));','buttons[i].setBackground(activeTileBg(fill,on?(q<1?BLUE_ACCENT:color):BORDER,on));')
+          s=rep(s,'buttons[i].setBackground(bg(fill, stroke, 10));','buttons[i].setBackground(activeTileBg(fill,active?accent:stroke,active));')
+          s=rep(s,'private GradientDrawable bg(int fill, int outline, int radius) {','''private GradientDrawable activeTileBg(int fill,int outline,boolean active){
+                  GradientDrawable shape=new GradientDrawable();shape.setColor(fill);shape.setCornerRadius(10);
+                  shape.setStroke(ComfortPresentation.stroke(active,2),outline);return shape;
+              }
+              private GradientDrawable bg(int fill, int outline, int radius) {''')
+          write('OverlayService.java',s)
+          s=load('SeatWidget.java')
+          # Remove the previous same-layer re-add workaround. Keep seats within visible map space.
+          s=rep(s,'boolean allowed,down,drag,cancelled,raisedForSplit;','boolean allowed,down,drag,cancelled;int normalX;')
+          s=rep(s,'if(root==null)create();if(!SplitOrder.open){raisedForSplit=false;}else if(root!=null&&!down&&!raisedForSplit&&lp.x+lp.width>sw*2/3&&SystemClock.uptimeMillis()-SplitOrder.openedAt>=450){raisedForSplit=true;raiseForSplit();}}','if(root==null)create();applySplitPosition();}')
+          s=rep(s,'lp.x=clamp(prefs(c).getInt(key(c,group,"x"),dx),sw-width);','normalX=clamp(prefs(c).getInt(key(c,group,"x"),dx),sw-width);lp.x=ComfortPresentation.x(SplitOrder.open,sw,width,normalX);')
+          a=s.index('void raiseForSplit(){');b=s.index('ui.removeCallbacks(hold);',s.index('void hide(){raisedForSplit=false;',a))
+          s=s[:a]+'''void applySplitPosition(){if(root==null||lp==null||!allowed||down)return;
+                                int next=ComfortPresentation.x(SplitOrder.open,sw,lp.width,normalX);if(next==lp.x)return;
+                                int old=lp.x;lp.x=next;try{wm.updateViewLayout(root,lp);NavDiagnostics.record(c,"COMFORT split seat position group="+group+" open="+SplitOrder.open+" x="+next+" normal="+normalX);}
+                                catch(RuntimeException ex){lp.x=old;NavDiagnostics.record(c,"COMFORT split seat move failed "+ex.getClass().getSimpleName());}}
+                            void hide(){'''+s[b:]
+          s=rep(s,'lp.x=clamp(px+Math.round(dx),sw-lp.width);','lp.x=ComfortPresentation.x(SplitOrder.open,sw,lp.width,px+Math.round(dx));')
+          # Only explicit user drag saves a position; automatic relocation never writes preferences.
+          s=rep(s,'if(down&&drag)prefs(c).edit().putInt(key(c,group,"x"),lp.x).putInt(key(c,group,"y"),lp.y).apply();','if(down&&drag){normalX=lp.x;prefs(c).edit().putInt(key(c,group,"x"),normalX).putInt(key(c,group,"y"),lp.y).apply();}')
+          s=rep(s,'int border=on?(heat?0xffb97545:0xff506d85):0xff444a54;','int border=on?color:0xff444a54;')
+          s=rep(s,'p.setStrokeWidth(1);p.setColor(border);c.drawRoundRect(new RectF(.5f,.5f,w-.5f,h-.5f),10,10,p);','float line=ComfortPresentation.stroke(on,1);float inset=line/2f;p.setStrokeWidth(line);p.setColor(border);c.drawRoundRect(new RectF(inset,inset,w-inset,h-inset),10,10,p);')
+          write('SeatWidget.java',s)
+          assert 'raiseForSplit' not in s and 'removeViewImmediate' not in s
+          assert 'ComfortPresentation.stroke(on,1)' in s
+          assert 'ComfortPresentation.stroke(active,2)' in load('OverlayService.java')
+          print('RC09 presentation patch applied')
+          PYCODE
+      - name: Apply RC10 shared optional split layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          write('SplitLayoutPolicy.java', r"""package io.github.gen5w.climatemini;
+          import java.util.*;
+          final class SplitLayoutPolicy {
+              static final class Box {
+                  final int x,y,w,h;
+                  Box(int x,int y,int w,int h){this.x=x;this.y=y;this.w=w;this.h=h;}
+                  Box at(int a,int b){return new Box(a,b,w,h);}
+              }
+              static int bound(int n,int max){return Math.max(0,Math.min(n,Math.max(0,max)));}
+              static boolean intersects(Box a,Box b){return a.x<b.x+b.w && a.x+a.w>b.x && a.y<b.y+b.h && a.y+a.h>b.y;}
+              static boolean free(Box b,List<Box> fixed){for(Box a:fixed)if(intersects(a,b))return false;return true;}
+              static Box[] arrange(boolean enabled,boolean split,int sw,int sh,Box[] normal){
+                  Box[] result=normal.clone();if(!enabled||!split)return result;
+                  int edge=ComfortPresentation.edge(true,sw);List<Box> fixed=new ArrayList<>();
+                  boolean[] moved=new boolean[normal.length];
+                  for(int i=0;i<normal.length;i++){Box b=normal[i];if(b.x+b.w<=edge)fixed.add(b);else moved[i]=true;}
+                  for(int i=0;i<normal.length;i++){if(!moved[i])continue;Box b=normal[i];int x=bound(b.x,edge-b.w),y=bound(b.y,sh-b.h);Box best=b.at(x,y);
+                      if(b.w<=edge&&b.h<=sh&&!free(best,fixed)){
+                          List<Integer> xs=new ArrayList<>(Arrays.asList(x,0,edge-b.w));List<Integer> ys=new ArrayList<>(Arrays.asList(y,0,sh-b.h));
+                          for(Box a:fixed){xs.add(a.x-b.w-4);xs.add(a.x+a.w+4);ys.add(a.y-b.h-4);ys.add(a.y+a.h+4);}
+                          long score=Long.MAX_VALUE;
+                          for(int xx:xs)for(int yy:ys){Box candidate=b.at(bound(xx,edge-b.w),bound(yy,sh-b.h));if(!free(candidate,fixed))continue;long dx=candidate.x-x,dy=candidate.y-y,d=dx*dx+dy*dy;if(d<score){score=d;best=candidate;}}
+                      }
+                      result[i]=best;fixed.add(best);
+                  }return result;
+              }
+          }
+          """)
+          s=load('MiniLayout.java')
+          s=rep(s,'static boolean vertical(Context c)', 'static boolean splitAutoMove(Context c){return prefs(c).getBoolean("split_auto_move",true);}\n    static boolean vertical(Context c)')
+          write('MiniLayout.java',s)
+          s=load('MainActivity.java')
+          s=rep(s,'LinearLayout settingsColumns=new LinearLayout(this);', '''android.widget.Switch splitMove=new android.widget.Switch(this);splitMove.setText("분할화면 시 위젯 자동 이동");splitMove.setTextColor(Color.WHITE);splitMove.setChecked(MiniLayout.splitAutoMove(this));content.addView(splitMove);
+                  TextView splitHelp=new TextView(this);splitHelp.setText("모든 위젯 공통 · 분할화면 종료 시 기존 위치로 복귀");splitHelp.setTextSize(13);splitHelp.setTextColor(0xffc0c9d2);content.addView(splitHelp);
+                  splitMove.setOnCheckedChangeListener((v,b)->{MiniLayout.prefs(this).edit().putBoolean("split_auto_move",b).apply();});
+                  LinearLayout settingsColumns=new LinearLayout(this);''')
+          write('MainActivity.java',s)
+          s=load('SeatWidget.java')
+          s=rep(s,'int normalX;','int normalX,normalY;')
+          s=rep(s,'if(root==null)create();applySplitPosition();','if(root==null)create();')
+          s=rep(s,'lp.x=ComfortPresentation.x(SplitOrder.open,sw,width,normalX);','lp.x=normalX;')
+          s=rep(s,'lp.y=clamp(prefs(c).getInt(key(c,group,"y"),dy),sh-height);','normalY=clamp(prefs(c).getInt(key(c,group,"y"),dy),sh-height);lp.y=normalY;')
+          a=s.index('void applySplitPosition(){');b=s.index('void hide(){',a)
+          s=s[:a]+'''void moveTo(int x,int y){if(root==null||lp==null||!allowed||down||(lp.x==x&&lp.y==y))return;
+                              int ox=lp.x,oy=lp.y;lp.x=x;lp.y=y;try{wm.updateViewLayout(root,lp);}catch(RuntimeException ex){lp.x=ox;lp.y=oy;NavDiagnostics.record(c,"COMFORT split seat move failed "+ex.getClass().getSimpleName());}}
+                          '''+s[b:]
+          s=rep(s,'lp.x=ComfortPresentation.x(SplitOrder.open,sw,lp.width,px+Math.round(dx));','lp.x=clamp(px+Math.round(dx),sw-lp.width);')
+          s=rep(s,'normalX=lp.x;prefs(c).edit().putInt(key(c,group,"x"),normalX).putInt(key(c,group,"y"),lp.y).apply();','normalX=lp.x;normalY=lp.y;prefs(c).edit().putInt(key(c,group,"x"),normalX).putInt(key(c,group,"y"),normalY).apply();')
+          write('SeatWidget.java',s)
+          s=load('OverlayService.java')
+          s=rep(s,'private boolean appliedVertical;','private boolean appliedVertical;\n    private int climateNormalX,climateNormalY;\n    private boolean climateTouchActive;')
+          s=rep(s,'if(SeatWidget.enabled(getApplicationContext()))SplitOrder.poll(getApplicationContext());','if(MiniLayout.anyOn(getApplicationContext()))SplitOrder.poll(getApplicationContext());')
+          s=rep(s,'boolean showClimate=shouldShow && preferences().getBoolean("climate_widget_enabled",true);','boolean showClimate=shouldShow && preferences().getBoolean("climate_widget_enabled",true);\n            if(!showClimate)climateTouchActive=false;\n            arrangeSplitWidgets(showClimate);')
+          s=rep(s,'barParams.x=clamp(preferences().getInt(MiniLayout.posKey(this,"x"),dx),0,Math.max(0,screenW-w));','climateNormalX=clamp(preferences().getInt(MiniLayout.posKey(this,"x"),dx),0,Math.max(0,screenW-w));barParams.x=climateNormalX;')
+          s=rep(s,'barParams.y=clamp(preferences().getInt(MiniLayout.posKey(this,"y"),dy),0,Math.max(0,screenH-h-(v?0:Math.max(8,Math.round(screenH*.021f)))));','climateNormalY=clamp(preferences().getInt(MiniLayout.posKey(this,"y"),dy),0,Math.max(0,screenH-h-(v?0:Math.max(8,Math.round(screenH*.021f)))));barParams.y=climateNormalY;')
+          s=rep(s,'barParams.x=clamp(barParams.x+(oldWidth-barParams.width)/2,0,Math.max(0,screenW-barParams.width));','climateNormalX=clamp(climateNormalX+(oldWidth-barParams.width)/2,0,Math.max(0,screenW-barParams.width));barParams.x=climateNormalX;')
+          s=rep(s,'barParams.y=clamp(barParams.y+(oldHeight-barParams.height),0,Math.max(0,screenH-barParams.height));','climateNormalY=clamp(climateNormalY+(oldHeight-barParams.height),0,Math.max(0,screenH-barParams.height));barParams.y=climateNormalY;')
+          s=rep(s,'preferences().edit().putInt(MiniLayout.posKey(this,"x"),barParams.x).putInt(MiniLayout.posKey(this,"y"),barParams.y).apply();','climateNormalX=barParams.x;climateNormalY=barParams.y;preferences().edit().putInt(MiniLayout.posKey(this,"x"),climateNormalX).putInt(MiniLayout.posKey(this,"y"),climateNormalY).apply();')
+          # Observe touch lifecycle at the existing handler, without modifying dispatch or command code.
+          pattern=r'(boolean\s+handleTouch\s*\(\s*MotionEvent\s+(\w+)\s*,[^)]*\)\s*\{)'
+          m=list(re.finditer(pattern,s));assert len(m)==1, 'handleTouch signature'
+          e=m[0].group(2)
+          s=s[:m[0].end()]+f'\n        if({e}.getActionMasked()==MotionEvent.ACTION_DOWN)climateTouchActive=true;else if({e}.getActionMasked()==MotionEvent.ACTION_UP||{e}.getActionMasked()==MotionEvent.ACTION_CANCEL)climateTouchActive=false;'+s[m[0].end():]
+          s=rep(s,'private void placeClimate(){', '''private void arrangeSplitWidgets(boolean showClimate){
+                  if(barParams==null||climateTouchActive)return;
+                  java.util.ArrayList<SplitLayoutPolicy.Box> normal=new java.util.ArrayList<>();
+                  java.util.ArrayList<SeatWidget.Panel> seatPanels=new java.util.ArrayList<>();
+                  boolean climate=showClimate&&bar!=null;
+                  if(climate)normal.add(new SplitLayoutPolicy.Box(climateNormalX,climateNormalY,barParams.width,barParams.height));
+                  if(seatWidget!=null)for(SeatWidget.Panel p:seatWidget.panels){if(p.allowed&&p.root!=null&&p.lp!=null){if(p.down)return;seatPanels.add(p);normal.add(new SplitLayoutPolicy.Box(p.normalX,p.normalY,p.lp.width,p.lp.height));}}
+                  SplitLayoutPolicy.Box[] next=SplitLayoutPolicy.arrange(MiniLayout.splitAutoMove(this),SplitOrder.open,screenW,screenH,normal.toArray(new SplitLayoutPolicy.Box[0]));
+                  int index=0;
+                  if(climate){SplitLayoutPolicy.Box b=next[index++];if(barParams.x!=b.x||barParams.y!=b.y){int ox=barParams.x,oy=barParams.y;barParams.x=b.x;barParams.y=b.y;try{windows.updateViewLayout(bar,barParams);}catch(RuntimeException ex){barParams.x=ox;barParams.y=oy;}}}
+                  for(SeatWidget.Panel p:seatPanels){SplitLayoutPolicy.Box b=next[index++];p.moveTo(b.x,b.y);}
+              }
+              private void placeClimate(){''')
+          write('OverlayService.java',s)
+          assert 'applySplitPosition' not in load('SeatWidget.java')
+          assert 'split_auto_move' in load('MainActivity.java') and 'arrangeSplitWidgets(showClimate)' in s
+          print('RC10 common optional split layout applied')
+          PYCODE
+      - name: Apply RC11 local popup diagnostics and default layout reset
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          s=load('MiniLayout.java')
+          s=rep(s,'static boolean splitAutoMove(Context c)', '''static int resetGeneration(Context c){return prefs(c).getInt("layout_reset_generation",0);}
+              static void resetAllLayouts(Context c){
+                  SharedPreferences.Editor e=prefs(c).edit().remove(ORDER).remove("mini_order_vertical").remove("x").remove("y").remove("x_vertical").remove("y_vertical").remove("seat_order");
+                  for(int g=0;g<3;g++)for(String d:new String[]{"h","v"})for(String k:new String[]{"x","y","order"})e.remove("seat_"+g+"_"+d+"_"+k);
+                  e.putInt("layout_reset_generation",resetGeneration(c)+1).apply();
+              }
+              static boolean splitAutoMove(Context c)''')
+          write('MiniLayout.java',s)
+          s=load('MainActivity.java')
+          s=rep(s,'reset.setText("기본 순서 복원")','reset.setText("기본값 복원")')
+          s=rep(s,'MiniLayout.reset(this);renderSettings();','MiniLayout.resetAllLayouts(this);renderSettings();refreshSwitches();')
+          write('MainActivity.java',s)
+          s=load('ComfortSettings.java')
+          s=rep(s,'reset.setText("기본 순서 복원")','reset.setText("기본값 복원")')
+          # Rebuild settings via Activity recreation so both columns reflect a global reset.
+          s=rep(s,'SeatWidget.reset(a,group);render(a,rows,group);','MiniLayout.resetAllLayouts(a);a.recreate();')
+          write('ComfortSettings.java',s)
+          s=load('OverlayService.java')
+          s=rep(s,'private boolean appliedVertical;','private boolean appliedVertical;\n    private int appliedResetGeneration=-1;')
+          s=rep(s,'if (!latestLayout.equals(appliedLayout)) populateControls();','if (!latestLayout.equals(appliedLayout)||appliedResetGeneration!=MiniLayout.resetGeneration(OverlayService.this)) populateControls();')
+          s=rep(s,'boolean changed=appliedVertical!=vertical;','boolean changed=appliedVertical!=vertical||appliedResetGeneration!=MiniLayout.resetGeneration(this);')
+          s=rep(s,'appliedVertical=vertical;','appliedVertical=vertical;appliedResetGeneration=MiniLayout.resetGeneration(this);')
+          write('OverlayService.java',s)
+          s=load('SeatWidget.java')
+          s=rep(s,'String s=vertical(c,group)+":"+order(c,group);','String s=vertical(c,group)+":"+order(c,group)+":"+MiniLayout.resetGeneration(c);')
+          write('SeatWidget.java',s)
+          s=load('DiagnosticActivity.java')
+          # Official release retains the original diagnostic PIN gate.
+          s=rep(s,'        records = new TextView(this);','''        Button popupStart=new Button(this);popupStart.setText("자동 호출 팝업 신호 분석 (2분)");content.addView(popupStart);
+                  popupStart.setOnClickListener(v->{PopupTrace.start(this);refresh();Toast.makeText(this,"지도 복귀 후 정차 상태에서 수동 호출 및 다음 곡 테스트",Toast.LENGTH_LONG).show();});
+                  Button popupStop=new Button(this);popupStop.setText("팝업 분석 종료");content.addView(popupStop);
+                  popupStop.setOnClickListener(v->{PopupTrace.stop();refresh();});
+                  records = new TextView(this);''')
+          write('DiagnosticActivity.java',s)
+          # Keep the original production diagnostic PIN gate.
+          write('PopupTrace.java',r"""package io.github.gen5w.climatemini;
+          import android.content.Context;
+          import android.os.Handler;
+          import android.os.Looper;
+          import java.io.*;
+          import java.lang.reflect.Method;
+          import java.util.*;
+          import java.util.regex.*;
+          /** Explicit 120s, read-only local test. No climate commands, no screenshots, no raw song/location text. */
+          final class PopupTrace {
+              private static final Handler UI=new Handler(Looper.getMainLooper());
+              private static volatile int generation;
+              private static Process child;
+              private static final Pattern LINE=Pattern.compile("^\\d\\d-\\d\\d\\s+\\d\\d:\\d\\d:\\d\\d\\.\\d+\\s+\\d+\\s+\\d+\\s+[VDIWEF]\\s+([^:]+):\\s*(.*)$");
+              private static final Pattern EVENT=Pattern.compile("(?i)split[_ .-]*screen|popup|pop[_ .-]*up|show[_ .-]*(?:osd|panel|window|menu)|hide[_ .-]*(?:osd|panel|window|menu)|dismiss|track[_ .-]*change|media[_ .-]*change|charging[_ .-]*station|favorite[_ .-]*station|window[_ .-]*visibility|setVisibility|onVisibilityChanged");
+              private static final Pattern STATE=Pattern.compile("(?i)\\b(?:true|false|visible|invisible|gone|show|hide|dismiss|open|close)\\b");
+              static synchronized void start(Context context){
+                  stop();final Context c=context.getApplicationContext();final int token=++generation;
+                  NavDiagnostics.record(c,"POPUP_PROBE START duration=120s READ_LOGS="+c.checkCallingOrSelfPermission("android.permission.READ_LOGS"));
+                  Thread t=new Thread(()->run(c,token),"popup-signal-observer");t.setDaemon(true);t.start();
+                  UI.postDelayed(()->{synchronized(PopupTrace.class){if(token==generation){stop();NavDiagnostics.record(c,"POPUP_PROBE END timeout");}}},120000);
+              }
+              static synchronized void stop(){generation++;if(child!=null){child.destroy();child=null;}}
+              private static void run(Context c,int token){
+                  try{
+                      Class<?> k=Class.forName("com.hkmc.split.manager.SplitScreenManager");
+                      List<String> names=new ArrayList<>();for(Method m:k.getMethods())if(m.getParameterTypes().length==0&&m.getName().matches("(?i)(is|get|has).*(split|popup|visible|show|osd).*"))names.add(m.getName()+":"+m.getReturnType().getSimpleName());
+                      Collections.sort(names);NavDiagnostics.record(c,"POPUP_PROBE GETTERS "+names);
+                  }catch(Exception e){NavDiagnostics.record(c,"POPUP_PROBE GETTERS unavailable "+e.getClass().getSimpleName());}
+                  Process p=null;
+                  try{
+                      p=new ProcessBuilder("/system/bin/logcat","-b","main","-b","system","-v","threadtime","-T","1").redirectErrorStream(true).start();
+                      synchronized(PopupTrace.class){if(token!=generation){p.destroy();return;}child=p;}
+                      int count=0;String previous="";long last=0;
+                      try(BufferedReader r=new BufferedReader(new InputStreamReader(p.getInputStream()))){String line;while(token==generation&&(line=r.readLine())!=null){
+                          Matcher m=LINE.matcher(line);if(!m.matches())continue;String tag=m.group(1).trim(),msg=m.group(2);
+                          if(!tag.matches("[A-Za-z0-9_.$-]{1,100}")||tag.equals("ClimateNavDiag"))continue;
+                          Matcher hit=EVENT.matcher(tag+" "+msg);if(!hit.find())continue;
+                          String event=hit.group();Matcher state=STATE.matcher(msg);String states="";while(state.find()&&states.length()<100)states+=" "+state.group();
+                          String summary="tag="+tag+" event="+event+" state="+states.trim();long now=android.os.SystemClock.uptimeMillis();
+                          if(summary.equals(previous)&&now-last<350)continue;previous=summary;last=now;
+                          NavDiagnostics.record(c,"POPUP_PROBE "+summary);if(++count>=600){NavDiagnostics.record(c,"POPUP_PROBE LIMIT 600");break;}
+                      }}
+                  }catch(Exception e){if(token==generation)NavDiagnostics.record(c,"POPUP_PROBE ERROR "+e.getClass().getSimpleName());}
+                  finally{if(p!=null)p.destroy();synchronized(PopupTrace.class){if(token==generation){child=null;NavDiagnostics.record(c,"POPUP_PROBE STREAM_END");}}}
+              }
+          }
+          """)
+          print('RC11 local popup observation and reset patch applied')
+          PYCODE
+      - name: Apply RC12 drag feedback and individual widget close
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          # A common visual drag state; preserve the exact original background, padding and alpha.
+          write('DragFeedback.java', '''package io.github.gen5w.climatemini;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.View;
+          final class DragFeedback {
+              private View target;
+              private Drawable background;
+              private float alpha;
+              private int l,t,r,b;
+              void begin(View view,int fill){
+                  if(view==null||target==view)return;
+                  end();target=view;background=view.getBackground();alpha=view.getAlpha();
+                  l=view.getPaddingLeft();t=view.getPaddingTop();r=view.getPaddingRight();b=view.getPaddingBottom();
+                  GradientDrawable shape=new GradientDrawable();shape.setColor(fill);shape.setCornerRadius(15);shape.setStroke(4,0xff3bded7);
+                  view.setBackground(shape);view.setPadding(l,t,r,b);view.setAlpha(alpha*.8f);
+              }
+              void end(){
+                  if(target==null)return;
+                  target.setBackground(background);target.setPadding(l,t,r,b);target.setAlpha(alpha);
+                  target=null;background=null;
+              }
+          }
+          ''')
+          write('DragDropPolicy.java','''package io.github.gen5w.climatemini;
+          final class DragDropPolicy {
+              static boolean contains(float x,float y,int left,int top,int w,int h){
+                  return w>0&&h>0&&x>=left&&y>=top&&x<left+w&&y<top+h;
+              }
+              static boolean close(boolean release,boolean moving,boolean inside){return release&&moving&&inside;}
+              static String seatPreference(int group){if(group==0)return "seat_widget_enabled";if(group==1||group==2)return "seat_panel_"+group;throw new IllegalArgumentException("group");}
+          }
+          ''')
+          write('SeatDropZone.java','''package io.github.gen5w.climatemini;
+          import android.content.Context;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          final class SeatDropZone {
+              private final Context c;private final WindowManager wm;private final int sw,sh,type,flags;
+              private TextView view;private boolean highlighted;
+              SeatDropZone(Context c,WindowManager wm,int sw,int sh,int type,int flags){this.c=c;this.wm=wm;this.sw=sw;this.sh=sh;this.type=type;this.flags=flags;}
+              private void paint(boolean active){if(view==null)return;highlighted=active;
+                  view.setText(active?"✕  손을 떼면 닫기":"↓  여기에 놓으면 닫기");
+                  GradientDrawable d=new GradientDrawable();d.setColor(active?0xff803840:0xee383137);d.setCornerRadius(14);d.setStroke(2,active?0xfff3a7ae:0xffa66c73);view.setBackground(d);
+              }
+              void show(){if(view!=null)return;TextView v=new TextView(c);v.setGravity(Gravity.CENTER);v.setTextColor(0xfff7e8e8);v.setTextSize(16);view=v;paint(false);
+                  int w=Math.min(340,sw-20),h=74;
+                  WindowManager.LayoutParams p=new WindowManager.LayoutParams(w,h,type,flags|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE|WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
+                  p.gravity=Gravity.TOP|Gravity.LEFT;p.x=(sw-w)/2;p.y=sh-h-12;
+                  try{wm.addView(v,p);}catch(RuntimeException e){view=null;NavDiagnostics.record(c,"COMFORT seat drop zone unavailable "+e.getClass().getSimpleName());}
+              }
+              boolean contains(float x,float y){if(view==null||view.getWidth()<=0||view.getHeight()<=0)return false;int[] pos=new int[2];view.getLocationOnScreen(pos);return DragDropPolicy.contains(x,y,pos[0],pos[1],view.getWidth(),view.getHeight());}
+              void highlight(float x,float y){if(view!=null){boolean active=contains(x,y);if(active!=highlighted)paint(active);}}
+              void hide(){if(view!=null){try{wm.removeView(view);}catch(RuntimeException ignored){}view=null;}highlighted=false;}
+          }
+          ''')
+          s=load('OverlayService.java')
+          s=rep(s,'private TextView dropView;','private TextView dropView;\n    private final DragFeedback dragFeedback=new DragFeedback();')
+          s=rep(s,'moving = true;\n                showDropZone();','moving = true;\n                dragFeedback.begin(bar,BG);\n                showDropZone();')
+          s=rep(s,'private void hideDropZone() {','private void hideDropZone() {\n        dragFeedback.end();')
+          # A hidden widget must not retain the drag state or leave a floating drop zone.
+          s=rep(s,'if(!showClimate)climateTouchActive=false;','if(!showClimate){climateTouchActive=false;fingerDown=false;moving=false;ui.removeCallbacks(unlockDrag);hideDropZone();}')
+          # No position save on ACTION_CANCEL; restore normal placement through the existing layout policy.
+          s=rep(s,'} else {\n                        climateNormalX=barParams.x;','} else if(e.getActionMasked()==MotionEvent.ACTION_UP) {\n                        climateNormalX=barParams.x;')
+          # Use the same precise unrounded, real-screen hit test as seats.
+          s=rep(s,'return bounds.contains(Math.round(rawX), Math.round(rawY));','return DragDropPolicy.contains(rawX,rawY,bounds.left,bounds.top,bounds.width(),bounds.height());')
+          write('OverlayService.java',s)
+          s=load('SeatWidget.java')
+          s=rep(s,'final Runnable hold=()->{if(down&&!cancelled&&allowed)drag=true;};','''final DragFeedback dragFeedback=new DragFeedback();SeatDropZone drop;
+                            final Runnable hold=this::beginDrag;
+                            void beginDrag(){if(down&&!cancelled&&allowed&&root!=null){drag=true;dragFeedback.begin(root,0xf1181b21);drop=new SeatDropZone(c,wm,sw,sh,lp.type,flags);drop.show();drop.highlight(x0,y0);}}
+                            void endDrag(){ui.removeCallbacks(hold);dragFeedback.end();if(drop!=null){drop.hide();drop=null;}}
+                            void dismissPanel(){
+                                prefs(c).edit().putBoolean(DragDropPolicy.seatPreference(group),false).apply();
+                                NavDiagnostics.record(c,"COMFORT seat dismissed group="+group);
+                                hide();
+                                if(!MiniLayout.anyOn(c)&&c instanceof android.app.Service){prefs(c).edit().putBoolean("visible",false).apply();((android.app.Service)c).stopSelf();}
+                            }''')
+          s=rep(s,'void hide(){ui.removeCallbacks(hold);down=drag=false;','void hide(){endDrag();down=drag=false;')
+          s=rep(s,'try{wm.updateViewLayout(root,lp);}catch(RuntimeException ignored){}}else if(Math.abs(dx)>18','try{wm.updateViewLayout(root,lp);}catch(RuntimeException ignored){}if(drop!=null)drop.highlight(e.getRawX(),e.getRawY());}else if(Math.abs(dx)>18')
+          s=rep(s,'case MotionEvent.ACTION_UP:ui.removeCallbacks(hold);if(down&&drag){normalX=lp.x;normalY=lp.y;prefs(c).edit().putInt(key(c,group,"x"),normalX).putInt(key(c,group,"y"),normalY).apply();}else if(down&&!cancelled&&downId==id)tap(id);down=drag=false;return true;', '''case MotionEvent.ACTION_UP:
+                                    boolean dismiss=DragDropPolicy.close(true,down&&drag,drop!=null&&drop.contains(e.getRawX(),e.getRawY()));
+                                    boolean save=down&&drag&&!dismiss;boolean click=down&&!drag&&!cancelled&&downId==id;
+                                    endDrag();down=drag=false;
+                                    if(dismiss){dismissPanel();return true;}
+                                    if(save){normalX=lp.x;normalY=lp.y;prefs(c).edit().putInt(key(c,group,"x"),normalX).putInt(key(c,group,"y"),normalY).apply();}
+                                    else if(click)tap(id);return true;''')
+          s=rep(s,'case MotionEvent.ACTION_CANCEL:ui.removeCallbacks(hold);down=drag=false;return true;','case MotionEvent.ACTION_CANCEL:endDrag();down=drag=false;return true;')
+          # Root padding is also a valid place to start moving, never a seat command.
+          s=rep(s,'root.setBackground(bg(0xf1181b21,0xff444a54,15));int prev=-1;','root.setBackground(bg(0xf1181b21,0xff444a54,15));root.setOnTouchListener((view,e)->touch(e,-1));int prev=-1;')
+          s=rep(s,'else if(click)tap(id);','else if(click&&id>=0)tap(id);')
+          # Prevent a stale long-press window after a fresh DOWN, including a stale cancelled gesture.
+          s=rep(s,'case MotionEvent.ACTION_DOWN:down=true;','case MotionEvent.ACTION_DOWN:endDrag();down=true;')
+          write('SeatWidget.java',s)
+          # Recognize the observed OSD extra spelling. No change to OEM state mapping or command path.
+          s=load('AirStatusMonitor.java')
+          s=rep(s,'n.equals("flag")||n.equals("extra_flag")','n.equals("flag")||n.equals("extra_flag")||n.equals("osd_flag")')
+          write('AirStatusMonitor.java',s)
+          assert 'DragDropPolicy.seatPreference(group)' in load('SeatWidget.java')
+          assert 'showPinGate();' in load('DiagnosticActivity.java')
+          assert 'unlocked=true;showDiagnostics();' not in load('DiagnosticActivity.java')
+          assert 'resetAllLayouts' in load('MiniLayout.java')
+          print('RC12 drag feedback, individual close and observed OSD key applied')
+          PYCODE
+      - name: Apply RC13 OEM air synchronization and in-place layout reset
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          # Only observed stock UI tuples. The arrow and dust color are never ON/OFF inputs.
+          write('AirOemObservation.java',r"""package io.github.gen5w.climatemini;
+          import java.util.regex.*;
+          final class AirOemObservation {
+              private static final Pattern UI=Pattern.compile("^updateAirCleanButton\\(\\) - \\[([A-Z_]+),\\s*([A-Z_]+),\\s*(true|false)\\]$");
+              static int uiRaw(String msg){Matcher m=UI.matcher(msg.trim());return m.matches()?(m.group(3).equals("true")?1:2):-1;}
+              static boolean acceptUi(long observed,long lastEvent,boolean authoritative){
+                  return observed>=lastEvent&&(!authoritative||observed-lastEvent>=1500L);
+              }
+              static boolean fresh(long observed,long now,long start){return observed>=start&&observed<=now+1000L;}
+          }
+          """)
+          s=load('AirState.java')
+          s=rep(s,'return purifier!=1?-1:confirmed==0||confirmed==1?confirmed:fromSymbol(symbol);','return purifier!=1?-1:confirmed==0||confirmed==1?confirmed:-1;')
+          write('AirState.java',s)
+          s=load('AirStatusMonitor.java')
+          s=rep(s,'import android.os.Bundle;','import android.os.Bundle;\nimport android.os.Handler;\nimport android.os.Looper;')
+          s=rep(s,'\\s+DATCService\\s*:\\s*(.*)$','\\s+(DATCService|NewClimateControl)\\s*:\\s*(.*)$') if '\\s+DATCService\\s*:\\s*(.*)$' in s else rep(s,r'\\s+DATCService\\s*:\\s*(.*)$',r'\\s+(DATCService|NewClimateControl)\\s*:\\s*(.*)$')
+          s=rep(s,'private static long lastEventAt;','private static long lastEventAt;\n    private static long uiSequence;\n    private static final Handler UI=new Handler(Looper.getMainLooper());')
+          s=rep(s,'static synchronized void stop(){active=false;++generation;','static synchronized void stop(){active=false;++generation;++uiSequence;')
+          s=rep(s,'if(valid(t)&&source.equals("oem_datc"))','if(valid(t)&&(source.equals("oem_datc")||source.equals("oem_ui")))')
+          s=rep(s,'private static long timestamp(String t,long now){try{','''private static synchronized void observeUi(Context c,int token,int next,long time){
+                  if(!valid(token)||AirState.fromOemStatus(next)<0)return;
+                  final long seq=++uiSequence;
+                  // Stock UI can emit the previous boolean during an animation transition; wait for its final tuple.
+                  UI.postDelayed(()->{synchronized(AirStatusMonitor.class){
+                      if(!valid(token)||seq!=uiSequence)return;
+                      boolean strong=source.equals("oem_datc")||source.equals("oem_osd");
+                      if(!AirOemObservation.acceptUi(time,lastEventAt,strong))return;
+                      publish(token,next,time,"oem_ui");
+                      NavDiagnostics.record(c,"COMFORT AIR STATUS OEM UI settled raw="+next+" state="+state());
+                  }},650L);
+              }
+              private static long timestamp(String t,long now){try{''')
+          s=rep(s,'"DATCService:D","*:S"','"DATCService:D","NewClimateControl:D","*:S"')
+          s=rep(s,'if(time<sessionStart)continue;','if(!AirOemObservation.fresh(time,System.currentTimeMillis(),sessionStart))continue;\n                    if(m.group(3).equals("NewClimateControl")){int v=AirOemObservation.uiRaw(m.group(4));if(v>=0)observeUi(c,token,v,time);continue;}')
+          s=rep(s,'int v=parseEvent(m.group(3));','int v=parseEvent(m.group(4));')
+          s=rep(s,'COMFORT AIR STATUS monitor started (live OEM only)','COMFORT AIR STATUS monitor started (live DATC + settled OEM UI)')
+          # Log interruption invalidates pending UI snapshots too; do not keep stale evidence.
+          s=rep(s,'finally{if(p!=null)p.destroy();synchronized(AirStatusMonitor.class){if(valid(token)){child=null;invalidateLog(token);}}}','finally{if(p!=null)p.destroy();synchronized(AirStatusMonitor.class){if(valid(token)){child=null;++uiSequence;invalidateLog(token);}}}')
+          write('AirStatusMonitor.java',s)
+          s=load('ComfortSignals.java')
+          s=rep(s,'"symbol_fallback"','"unconfirmed"')
+          # Diagnostics distinguish display uncertainty from an actual OFF. No guessed command on unknown state.
+          s=rep(s,'NavDiagnostics.record(c,"COMFORT AIR blocked: state="+before+" or HVAC OFF");','NavDiagnostics.record(c,"COMFORT AIR blocked: state="+before+" or HVAC OFF; open OEM climate screen to synchronize");')
+          write('ComfortSignals.java',s)
+          s=load('OverlayService.java')
+          s=rep(s,'AIR CLEAN: 공조 상태 또는 순정 신호 확인 필요','AIR CLEAN: 순정 공조 화면에서 상태를 확인해 주세요')
+          s=rep(s,'if (!latestLayout.equals(appliedLayout)||appliedResetGeneration!=MiniLayout.resetGeneration(OverlayService.this)) populateControls();','''if (!latestLayout.equals(appliedLayout)||appliedResetGeneration!=MiniLayout.resetGeneration(OverlayService.this)) {
+                          boolean reset=appliedResetGeneration!=MiniLayout.resetGeneration(OverlayService.this);
+                          populateControls();
+                          if(reset)NavDiagnostics.record(OverlayService.this,"LAYOUT_RESET applied; OEM air monitor unchanged state="+AirStatusMonitor.state());
+                      }''')
+          write('OverlayService.java',s)
+          s=load('MainActivity.java')
+          s=rep(s,'MiniLayout.resetAllLayouts(this);renderSettings();refreshSwitches();','restoreWidgetDefaults();')
+          s=rep(s,'private void refreshSwitches(){','void restoreWidgetDefaults(){MiniLayout.resetAllLayouts(this);renderSettings();refreshSwitches();NavDiagnostics.record(this,"LAYOUT_RESET requested; OEM air monitor unchanged state="+AirStatusMonitor.state());}\n    private void refreshSwitches(){')
+          write('MainActivity.java',s)
+          s=load('ComfortSettings.java')
+          s=rep(s,'MiniLayout.resetAllLayouts(a);a.recreate();','if(a instanceof MainActivity)((MainActivity)a).restoreWidgetDefaults();else{MiniLayout.resetAllLayouts(a);render(a,rows,group);}')
+          write('ComfortSettings.java',s)
+          assert '||n.equals("osd_flag")' in load('AirStatusMonitor.java')
+          assert 'NewClimateControl:D' in load('AirStatusMonitor.java')
+          assert 'AirStatusMonitor.stop()' in load('OverlayService.java')
+          assert 'setter.invoke(svc,7,value)' in load('ComfortSignals.java')
+          assert 'a.recreate()' not in load('ComfortSettings.java')
+          assert 'DragDropPolicy.seatPreference(group)' in load('SeatWidget.java')
+          print('RC13 independent OEM UI observation, unknown-state safety and in-place reset applied')
+          PYCODE
+      - name: Apply RC14 square seats and widget themes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          write('SeatLayoutPolicy.java','''package io.github.gen5w.climatemini;
+          final class SeatLayoutPolicy {
+              static final int HORIZONTAL=0,VERTICAL=1,SQUARE=2;
+              static final int WIDTH=198,HEIGHT=150;
+              static int mode(int group,int saved,boolean legacyPresent,boolean legacyVertical){
+                  if(group!=0)return legacyVertical?VERTICAL:HORIZONTAL;
+                  if(saved>=0&&saved<=2)return saved;
+                  return legacyPresent?(legacyVertical?VERTICAL:HORIZONTAL):SQUARE;
+              }
+              static String key(int mode){return mode==SQUARE?"q":mode==VERTICAL?"v":"h";}
+              static int[] squareDefault(){return new int[]{0,2,1,3};}
+              static int slot(int side,int row){return side+2*row;}
+              static boolean enabledDefault(){return true;}
+              static boolean splitDefault(){return false;}
+          }
+          ''')
+          write('ThemePalette.java','''package io.github.gen5w.climatemini;
+          final class ThemePalette {
+              static final int AUTO=0,DAY=1,NIGHT=2;
+              // Android UI_MODE_NIGHT_* masked values; undefined keeps the existing night style.
+              static boolean dark(int mode,int uiNight){return mode==NIGHT||(mode!=DAY&&uiNight!=0x10);}
+              static int accent(int c,boolean dark){
+                  if(dark)return c;
+                  return 0xff000000|(((c>>>16)&255)*60/100<<16)|(((c>>>8)&255)*60/100<<8)|((c&255)*60/100);
+              }
+              static int tile(int original,int accent,boolean active,boolean dark){
+                  if(dark)return original;
+                  if(!active)return 0xffe3e7eb;
+                  int r=(255*82+((accent>>>16)&255)*18)/100,g=(255*82+((accent>>>8)&255)*18)/100,b=(255*82+(accent&255)*18)/100;
+                  return 0xff000000|(r<<16)|(g<<8)|b;
+              }
+              static int border(int original,boolean active,boolean dark){return dark?original:active?accent(original,false):0xff96a2ad;}
+              static int label(int original,boolean dark){return dark?original:0xff263442;}
+              static int root(int original,boolean dark){return dark?original:0xfff5f7fa;}
+              static int rootBorder(int original,boolean dark){return dark?original:0xff8996a2;}
+              static int levelOff(boolean dark){return dark?0xff50565e:0xffa7afb8;}
+              static int divider(boolean dark){return dark?0xff777f89:0xff7c8894;}
+          }
+          ''')
+          write('WidgetTheme.java','''package io.github.gen5w.climatemini;
+          import android.content.Context;
+          import android.content.res.Configuration;
+          final class WidgetTheme {
+              static final String KEY="widget_theme_mode";
+              private static String last="";
+              static int mode(Context c){int m=MiniLayout.prefs(c).getInt(KEY,ThemePalette.AUTO);return m>=0&&m<=2?m:ThemePalette.AUTO;}
+              static int uiNight(Context c){return c.getResources().getConfiguration().uiMode&Configuration.UI_MODE_NIGHT_MASK;}
+              static boolean dark(Context c){return ThemePalette.dark(mode(c),uiNight(c));}
+              static void report(Context c){int m=mode(c),n=uiNight(c);String s="mode="+m+" androidUiNight="+n+" dark="+ThemePalette.dark(m,n)+" source="+(m==0?"android_configuration":"manual");if(!s.equals(last)){last=s;NavDiagnostics.record(c,"WIDGET_THEME "+s);}}
+          }
+          ''')
+          s=load('SeatWidget.java')
+          s=rep(s,'getBoolean("seat_widget_enabled",false)','getBoolean("seat_widget_enabled",SeatLayoutPolicy.enabledDefault())')
+          s=rep(s,'static boolean split(Context c){return prefs(c).getBoolean("seat_split",true);}','''static boolean split(Context c){return prefs(c).getBoolean("seat_split",hasLegacyPlacement(c,LEFT)||hasLegacyPlacement(c,RIGHT)||SeatLayoutPolicy.splitDefault());}
+              static boolean hasLegacyPlacement(Context c,int group){for(String d:new String[]{"h","v"})for(String k:new String[]{"x","y","order"})if(prefs(c).contains("seat_"+group+"_"+d+"_"+k))return true;return false;}''')
+          s=rep(s,'static boolean vertical(Context c,int group){return prefs(c).getBoolean("seat_vertical_"+group,group!=ALL);}', '''static int mode(Context c,int group){String key="seat_vertical_"+group;return SeatLayoutPolicy.mode(group,prefs(c).getInt("seat_layout_all",-1),prefs(c).contains(key)||group==ALL&&hasLegacyPlacement(c,ALL),prefs(c).getBoolean(key,group!=ALL));}
+              static boolean vertical(Context c,int group){return mode(c,group)==SeatLayoutPolicy.VERTICAL;}
+              static void setMode(Context c,int group,int mode){SharedPreferences.Editor e=prefs(c).edit();if(group==ALL)e.putInt("seat_layout_all",mode);if(mode!=SeatLayoutPolicy.SQUARE)e.putBoolean("seat_vertical_"+group,mode==SeatLayoutPolicy.VERTICAL);e.apply();}''')
+          s=rep(s,'(vertical(c,group)?"v":"h")','SeatLayoutPolicy.key(mode(c,group))')
+          s=rep(s,'int[] def=defaultIds(group,vertical(c,group));','int[] def=mode(c,group)==SeatLayoutPolicy.SQUARE?SeatLayoutPolicy.squareDefault():defaultIds(group,vertical(c,group));')
+          s=rep(s,'group==ALL&&!vertical(c,group)?prefs(c).getString("seat_order",""):""','group==ALL&&mode(c,group)==SeatLayoutPolicy.HORIZONTAL?prefs(c).getString("seat_order",""):""')
+          s=rep(s,'String s=vertical(c,group)+":"+order(c,group)+":"+MiniLayout.resetGeneration(c);','String s=mode(c,group)+":"+order(c,group)+":"+MiniLayout.resetGeneration(c);')
+          # Maintain the same touch handler/command path in all three layouts. Square keeps four slots,
+          # including non-interactive empty placeholders for user-disabled buttons.
+          a=s.index('            boolean v=vertical(c,group),partition=');b=s.index('            lp=new WindowManager.LayoutParams(width,height',a)
+          s=s[:a]+'''            boolean square=mode(c,group)==SeatLayoutPolicy.SQUARE,v=vertical(c,group),partition=group==ALL&&left&&right;int n=ids.size();
+                      int width=square?SeatLayoutPolicy.WIDTH:v?98:10+88*n+(partition?12:0),height=square?SeatLayoutPolicy.HEIGHT:v?10+70*n+(partition?12:0):76;
+                      root=new LinearLayout(c);root.setOrientation(v?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);root.setGravity(Gravity.CENTER);root.setPadding(5,5,5,5);root.setOnTouchListener((view,e)->touch(e,-1));
+                      dividers.clear();appliedDark=null;applyTheme();
+                      if(square){
+                          for(int side=0;side<2;side++){
+                              if(side==1)addDivider(root,false,true);
+                              LinearLayout column=new LinearLayout(c);column.setOrientation(LinearLayout.VERTICAL);column.setOnTouchListener((view,e)->touch(e,-1));root.addView(column,new LinearLayout.LayoutParams(88,140));
+                              for(int id:order(c,group))if(id%2==side){
+                                  if(selected(c,id))addTile(column,id,true);
+                                  else{View empty=new View(c);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(84,66);p.setMargins(2,2,2,2);column.addView(empty,p);}
+                              }
+                          }
+                      }else{int prev=-1;for(int id:ids){if(partition&&prev>=0&&prev%2!=id%2)addDivider(root,v,false);prev=id;addTile(root,id,v);}}
+          '''+s[b:]
+          s=rep(s,'void render(){for(int i=0;i<4;i++)if(tiles[i]!=null)', '''final java.util.ArrayList<View> dividers=new java.util.ArrayList<>();Boolean appliedDark;
+                  void addDivider(LinearLayout parent,boolean vertical,boolean square){View line=new View(c);line.setBackgroundColor(ThemePalette.divider(WidgetTheme.dark(c)));LinearLayout.LayoutParams d=new LinearLayout.LayoutParams(vertical?54:2,vertical?2:square?132:46);d.setMargins(vertical?0:5,vertical?5:0,vertical?0:5,vertical?5:0);parent.addView(line,d);dividers.add(line);}
+                  void addTile(LinearLayout parent,int id,boolean vertical){Tile t=new Tile(c,id);tiles[id]=t;LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(84,66);p.setMargins(2,vertical?2:0,2,vertical?2:0);parent.addView(t,p);t.setOnTouchListener((view,e)->touch(e,id));}
+                  void applyTheme(){if(root==null||drag)return;boolean dark=WidgetTheme.dark(c);if(appliedDark!=null&&appliedDark==dark)return;appliedDark=dark;root.setBackground(bg(ThemePalette.root(0xf1181b21,dark),ThemePalette.rootBorder(0xff444a54,dark),15));root.setPadding(5,5,5,5);for(View d:dividers)d.setBackgroundColor(ThemePalette.divider(dark));}
+                  void render(){applyTheme();for(int i=0;i<4;i++)if(tiles[i]!=null)''')
+          s=rep(s,'if(root==null)create();}','if(root==null)create();else applyTheme();}')
+          s=rep(s,'int border=on?color:0xff444a54;','boolean dark=WidgetTheme.dark(getContext());fill=ThemePalette.tile(fill,color,on,dark);int border=ThemePalette.border(on?color:0xff444a54,on,dark);color=ThemePalette.accent(color,dark);')
+          s=rep(s,'p.setColor(on?Color.WHITE:0xffd7d9de);','p.setColor(ThemePalette.label(on?Color.WHITE:0xffd7d9de,dark));')
+          s=rep(s,'p.setColor(j<level?color:0xff50565e);float x=w/2-16+j*11;c.drawRoundRect(new RectF(x,53,x+9,57),2,2,p);','p.setColor(j<level?color:ThemePalette.levelOff(dark));float x=w/2-25+j*18;c.drawRoundRect(new RectF(x,53,x+14,61),2.5f,2.5f,p);')
+          s=rep(s,'p.setColor(0xff9199a4);p.setTextSize(9);','p.setColor(ThemePalette.label(0xff9199a4,dark));p.setTextSize(9);')
+          # During dragging keep the same mint outline and appropriate light/dark fill.
+          s=rep(s,'dragFeedback.begin(root,0xf1181b21);','dragFeedback.begin(root,ThemePalette.root(0xf1181b21,WidgetTheme.dark(c)));')
+          write('SeatWidget.java',s)
+          s=load('ComfortSettings.java')
+          s=rep(s,'static void add(Activity a,LinearLayout p,Runnable sync)', '''interface ModeChoice{void set(int value);}
+           static void modes(Activity a,LinearLayout p,String[] names,int current,ModeChoice cb){RadioGroup g=new RadioGroup(a);g.setOrientation(RadioGroup.HORIZONTAL);int[] ids=new int[names.length];for(int i=0;i<names.length;i++){RadioButton v=new RadioButton(a);ids[i]=View.generateViewId();v.setId(ids[i]);v.setText(names[i]);v.setTextColor(Color.WHITE);g.addView(v,new RadioGroup.LayoutParams(0,-2,1));}g.check(ids[current]);p.addView(g);g.setOnCheckedChangeListener((view,id)->{for(int i=0;i<ids.length;i++)if(ids[i]==id){cb.set(i);break;}});}
+           static void addTheme(Activity a,LinearLayout p){p.addView(text(a,"위젯 주야간 테마",17));modes(a,p,new String[]{"자동 (시스템)","주간 고정","야간 고정"},WidgetTheme.mode(a),m->MiniLayout.prefs(a).edit().putInt(WidgetTheme.KEY,m).apply());}
+           static void add(Activity a,LinearLayout p,Runnable sync)''')
+          s=rep(s,'direction(a,section,SeatWidget.vertical(a,group),v->{SeatWidget.prefs(a).edit().putBoolean("seat_vertical_"+group,v).apply();render(a,rows,group);});','if(group==SeatWidget.ALL)modes(a,section,new String[]{"가로 배치","세로 배치","정사각 배치"},SeatWidget.mode(a,group),m->{SeatWidget.setMode(a,group,m);render(a,rows,group);});else direction(a,section,SeatWidget.vertical(a,group),v->{SeatWidget.setMode(a,group,v?SeatLayoutPolicy.VERTICAL:SeatLayoutPolicy.HORIZONTAL);render(a,rows,group);});')
+          write('ComfortSettings.java',s)
+          s=load('MiniLayout.java')
+          s=rep(s,'new String[]{"h","v"}','new String[]{"h","v","q"}')
+          s=rep(s,'e.putInt("layout_reset_generation",resetGeneration(c)+1).apply();','e.putBoolean("seat_split",false).putInt("seat_layout_all",SeatLayoutPolicy.SQUARE);\n        e.putInt("layout_reset_generation",resetGeneration(c)+1).apply();')
+          write('MiniLayout.java',s)
+          s=load('MainActivity.java')
+          s=rep(s,'LinearLayout settingsColumns=new LinearLayout(this);','ComfortSettings.addTheme(this,content);\n        LinearLayout settingsColumns=new LinearLayout(this);')
+          write('MainActivity.java',s)
+          s=load('OverlayService.java')
+          s=rep(s,'private final DragFeedback dragFeedback=new DragFeedback();','private final DragFeedback dragFeedback=new DragFeedback();\n    private Boolean climateDark;')
+          s=rep(s,'dragFeedback.begin(bar,BG);','dragFeedback.begin(bar,ThemePalette.root(BG,WidgetTheme.dark(OverlayService.this)));')
+          s=rep(s,'private void updateButtons() {','''private void updateButtons() {
+                  boolean dark=WidgetTheme.dark(this);WidgetTheme.report(this);
+                  if(bar!=null&&!moving&&(climateDark==null||climateDark!=dark)){
+                      climateDark=dark;bar.setBackground(bg(ThemePalette.root(BG,dark),ThemePalette.rootBorder(BORDER,dark),15));bar.setPadding(5,5,5,5);
+                  }''')
+          # Wrap only the existing climate tile rendering calls (no command or state logic).
+          s,n=re.subn(r'symbols\[i\]\.setTint\(([^;]+)\);',r'symbols[i].setTint(ThemePalette.accent(\1,dark));',s);assert n>=2,n
+          s,n=re.subn(r'nameLabels\[i\]\.setTextColor\(([^;]+)\);',r'nameLabels[i].setTextColor(ThemePalette.label(\1,dark));',s);assert n>=2,n
+          s=rep(s,'shape.setColor(fill);shape.setCornerRadius(10);','boolean dark=WidgetTheme.dark(this);shape.setColor(ThemePalette.tile(fill,outline,active,dark));shape.setCornerRadius(10);')
+          s=rep(s,'shape.setStroke(ComfortPresentation.stroke(active,2),outline);','shape.setStroke(ComfortPresentation.stroke(active,2),ThemePalette.border(outline,active,dark));')
+          write('OverlayService.java',s)
+          assert 'seatTap(c,id)' in load('SeatWidget.java') and 'DragDropPolicy.seatPreference(group)' in load('SeatWidget.java')
+          assert 'AirStatusMonitor.stop()' in load('OverlayService.java') and 'arrangeSplitWidgets(showClimate)' in load('OverlayService.java')
+          print('RC14 square seat layout, defaults, stage indicators and Android configuration theme applied')
+          PYCODE
+      - name: Apply RC15 fast controls and boot air observation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          write('SeatFastPolicy.java','''package io.github.gen5w.climatemini;
+          final class SeatFastPolicy {
+              static int next(int actual,int pending,int option,int id){return SeatCycle.next(pending>=0?pending:actual,option,id<2);}
+              static boolean validTarget(int raw,int option){return option>=1&&option<=6&&(raw==2||(raw>=3&&raw<=5&&SeatCycle.supports(option,false)&&(option%2==0||raw!=4))||(raw>=6&&raw<=8&&SeatCycle.supports(option,true)&&(option%2==0||raw!=7)));}
+              static boolean followUp(boolean confirmed,int sent,int desired){return confirmed&&desired>=0&&sent!=desired;}
+          }
+          ''')
+          s=load('ComfortSignals.java')
+          s=rep(s,'final int left,right,leftOpt,rightOpt;','final int left,right,leftOpt,rightOpt;final long sampledAt=android.os.SystemClock.elapsedRealtime();')
+          s=rep(s,'static synchronized boolean seatTap(Context c,int id){\n        Seats s=readSeats(c);int next=SeatCycle.next(s.raw(id),s.opt(id),id<2);\n        if(next<0)return false;', '''static synchronized boolean seatTap(Context c,int id){
+                  Seats s=readSeats(c);int next=SeatCycle.next(s.raw(id),s.opt(id),id<2);
+                  return setSeatTarget(c,id%2,next);
+              }
+              static synchronized boolean setSeatTarget(Context c,int id,int next){
+                  Seats s=readSeats(c);
+                  if(s.raw(id)<2||s.raw(id)>8||!SeatFastPolicy.validTarget(next,s.opt(id)))return false;
+                  if(s.raw(id)==next)return true;''')
+          # Read-only named getter diagnostics: not treated as confirmed until paired OFF/ON evidence exists.
+          s=rep(s,'private static int[] readAir(Object svc){','''private static long lastAirGetterProbe;private static String lastAirGetterTrace="";
+              private static void probeAirGetters(Context c,Object svc){
+                  if(svc==null)return;long now=android.os.SystemClock.elapsedRealtime();
+                  if(lastAirGetterProbe!=0&&now-lastAirGetterProbe<3000)return;lastAirGetterProbe=now;
+                  StringBuilder b=new StringBuilder();
+                  for(String name:new String[]{"getNewAirCleaningStatus","getAirCleaningStatus","getAirCleaningOnOff","getAirCleaningState","getAirCleanModeControl","isAirCleaningOn","isAirCleanerOn"}){
+                      Object value=get(svc,name);if(value instanceof Number||value instanceof Boolean)b.append(name).append('=').append(value).append(' ');
+                  }
+                  String line=b.length()==0?"no named state getter exposed":b.toString();
+                  line+=" confirmed="+AirStatusMonitor.state();
+                  if(!line.equals(lastAirGetterTrace)){lastAirGetterTrace=line;NavDiagnostics.record(c,"COMFORT AIR GETTER_READONLY "+line);}
+              }
+              private static int[] readAir(Object svc){''')
+          s=rep(s,'try{v=readAir(named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub"));}catch(Throwable ignored){}','try{Object svc=named(c,"DATC_SERVICE","com.hkmc.micom.datc","com.hkmc.datc.IDATCService$Stub");v=readAir(svc);probeAirGetters(c,svc);}catch(Throwable ignored){}')
+          write('ComfortSignals.java',s)
+          s=load('SeatWidget.java')
+          s=rep(s,'boolean closed,busy;','volatile boolean closed;final boolean[] inFlight=new boolean[2];final int[] desired={-1,-1};final long[] tapAt=new long[2];final java.util.concurrent.ExecutorService seatIo=java.util.concurrent.Executors.newSingleThreadExecutor();')
+          s=rep(s,'void close(){closed=true;for(Panel p:panels)p.hide();}','void close(){closed=true;seatIo.shutdownNow();for(Panel p:panels)p.hide();}')
+          s=rep(s,'void update(ComfortSignals.Seats s){if(s!=null){state=s;for(Panel p:panels)p.render();}}','''void update(ComfortSignals.Seats s){if(s!=null&&s.sampledAt>=state.sampledAt){state=s;renderAll();}}
+              void renderAll(){for(Panel p:panels)p.render();}
+              int displayedLevel(int id){int raw=desired[id%2]>=0?desired[id%2]:state.raw(id);return state.supports(id)?SeatCycle.level(raw,id<2):-1;}''')
+          s=rep(s,'tiles[i].level=state.supports(i)?state.level(i):-1;','tiles[i].level=displayedLevel(i);')
+          a=s.index('    void tap(int id){if(busy||closed)return;');b=s.index('    static final class Tile',a)
+          s=s[:a]+'''    void tap(int id){
+                  if(closed||id<0||id>=4)return;
+                  int side=id%2;int next=SeatFastPolicy.next(state.raw(id),desired[side],state.opt(id),id);
+                  if(next<0){Toast.makeText(c,NAMES[id]+" : 차량 상태 또는 제어 API 미확인",Toast.LENGTH_SHORT).show();return;}
+                  desired[side]=next;tapAt[side]=SystemClock.uptimeMillis();
+                  if(tapSound!=null)tapSound.run();renderAll();
+                  if(!inFlight[side])dispatchSeat(side);
+              }
+              void dispatchSeat(int side){
+                  if(closed||desired[side]<0)return;
+                  final int target=desired[side];final long accepted=tapAt[side];inFlight[side]=true;
+                  seatIo.execute(()->{
+                      if(closed||Thread.currentThread().isInterrupted())return;
+                      long start=SystemClock.uptimeMillis();
+                      boolean sent=ComfortSignals.setSeatTarget(c,side,target);
+                      ComfortSignals.Seats actual=ComfortSignals.readSeats(c);
+                      long deadline=start+1200L;
+                      while(sent&&!closed&&actual.raw(side)!=target&&SystemClock.uptimeMillis()<deadline){
+                          try{Thread.sleep(100);}catch(InterruptedException e){return;}
+                          actual=ComfortSignals.readSeats(c);
+                      }
+                      final ComfortSignals.Seats result=actual;final boolean confirmed=sent&&actual.raw(side)==target;
+                      NavDiagnostics.record(c,"COMFORT SEAT_FAST side="+side+" target="+target+" actual="+actual.raw(side)+" queueMs="+(start-accepted)+" confirmMs="+(SystemClock.uptimeMillis()-start)+" confirmed="+confirmed);
+                      ui.post(()->{
+                          if(closed)return;inFlight[side]=false;
+                          boolean again=SeatFastPolicy.followUp(confirmed,target,desired[side]);
+                          if(!again)desired[side]=-1;
+                          update(result);renderAll();
+                          if(again)dispatchSeat(side);
+                          else if(!confirmed)Toast.makeText(c,"시트: 순정 상태 미확인",Toast.LENGTH_SHORT).show();
+                      });
+                  });
+              }
+          '''+s[b:]
+          write('SeatWidget.java',s)
+          write('ClimateTapQueue.java','''package io.github.gen5w.climatemini;
+          import java.util.ArrayDeque;
+          final class ClimateTapQueue {
+              private static final int CAP=4;private static final long TTL=2000;
+              static final class Tap{final int id;final long at;Tap(int id,long at){this.id=id;this.at=at;}}
+              private final ArrayDeque<Tap> q=new ArrayDeque<>();
+              void expire(long now){while(!q.isEmpty()&&now-q.peek().at>TTL)q.remove();}
+              boolean add(int id,long now){expire(now);if(q.size()>=CAP)return false;q.add(new Tap(id,now));return true;}
+              Tap poll(long now){expire(now);return q.poll();}
+              boolean empty(long now){expire(now);return q.isEmpty();}
+              void clear(){q.clear();}
+          }
+          ''')
+          s=load('OverlayService.java')
+          s=rep(s,'private void control(int index) {','''private final ClimateTapQueue climateTapQueue=new ClimateTapQueue();
+              private boolean replayingClimateTap;
+              private final Runnable climateDrain=this::drainClimateTaps;
+              private void drainClimateTaps(){
+                  if(!running||!mapAllowed||bar==null||bar.getVisibility()!=View.VISIBLE){climateTapQueue.clear();return;}
+                  long now=SystemClock.uptimeMillis();
+                  if(climateTapQueue.empty(now))return;
+                  if(commandPending||now-lastCommandMs<280){ui.postDelayed(climateDrain,60);return;}
+                  ClimateTapQueue.Tap next=climateTapQueue.poll(now);
+                  if(next!=null&&MiniLayout.enabled(this,next.id)){
+                      NavDiagnostics.record(this,"CLIMATE TAP_QUEUE id="+next.id+" queueMs="+(now-next.at));
+                      replayingClimateTap=true;try{control(next.id);}finally{replayingClimateTap=false;}
+                  }
+                  if(!climateTapQueue.empty(SystemClock.uptimeMillis()))ui.postDelayed(climateDrain,60);
+              }
+              private void control(int index) {''')
+          s=rep(s,'if (commandPending || now - lastCommandMs < 280) return;','''if (commandPending || now - lastCommandMs < 280 || (!replayingClimateTap&&!climateTapQueue.empty(now))) {
+                      if(!replayingClimateTap&&climateTapQueue.add(index,now)){
+                          playTap();ui.removeCallbacks(climateDrain);ui.postDelayed(climateDrain,60);
+                      }
+                      return;
+                  }''')
+          s=rep(s,'private void playTap() {','private void playTap() {\n        if(replayingClimateTap)return;')
+          s=rep(s,'try { Thread.sleep(650); } catch (InterruptedException ignored) { }\n                int current=WheelHeatProbe.read(getApplicationContext());','''int readback=WheelHeatProbe.read(getApplicationContext());
+                          if(sent)for(int attempt=0;attempt<6&&readback!=intentTarget;attempt++){
+                              try{Thread.sleep(100);}catch(InterruptedException e){break;}
+                              readback=WheelHeatProbe.read(getApplicationContext());
+                          }
+                          final int current=readback;''')
+          s=rep(s,'for(int attempt=0;attempt<5;attempt++){try{Thread.sleep(350);}','for(int attempt=0;attempt<12;attempt++){try{Thread.sleep(150);}')
+          s=rep(s,'running = false;\n        if(seatWidget!=null)','running = false;\n        ui.removeCallbacks(climateDrain);climateTapQueue.clear();\n        if(seatWidget!=null)')
+          write('OverlayService.java',s)
+          write('AirBootEvidence.java','''package io.github.gen5w.climatemini;
+          final class AirBootEvidence {
+              // logcat can contain events produced before this service registers, within this head-unit boot.
+              static long bootWall(long wall,long elapsed){return wall-elapsed;}
+              static boolean accept(long observed,long now,long start,long bootWall,boolean datc){
+                  return observed<=now+1000L&&observed>=0&&(observed>=start||(datc&&bootWall>0&&observed>=bootWall&&now-observed<=120000L));
+              }
+          }
+          ''')
+          s=load('AirStatusMonitor.java')
+          s=rep(s,'long sessionStart=started;','long sessionStart=started;\n                long bootWall=AirBootEvidence.bootWall(System.currentTimeMillis(),android.os.SystemClock.elapsedRealtime());')
+          s=rep(s,'if(!AirOemObservation.fresh(time,System.currentTimeMillis(),sessionStart))continue;','''boolean datc=m.group(3).equals("DATCService");
+                              if(!AirBootEvidence.accept(time,System.currentTimeMillis(),sessionStart,bootWall,datc))continue;''')
+          s=rep(s,'publish(token,v,time,"oem_datc");NavDiagnostics.record(c,"COMFORT AIR STATUS OEM NewAirCleaningStatus="+v+" state="+state());','''if(AirState.fromOemStatus(v)<0)continue;
+                              boolean early=time<sessionStart;
+                              publish(token,v,time,early?"oem_boot_datc":"oem_datc");
+                              NavDiagnostics.record(c,"COMFORT AIR STATUS OEM NewAirCleaningStatus="+v+" state="+state()+" bootReplay="+early+" ageMs="+(System.currentTimeMillis()-time));''')
+          s=rep(s,'source.equals("oem_datc")||source.equals("oem_ui")','source.equals("oem_datc")||source.equals("oem_boot_datc")||source.equals("oem_ui")')
+          s=rep(s,'source.equals("oem_datc")||source.equals("oem_osd")','source.equals("oem_datc")||source.equals("oem_boot_datc")||source.equals("oem_osd")')
+          s=rep(s,'COMFORT AIR STATUS monitor started (live DATC + settled OEM UI)','COMFORT AIR STATUS monitor started (current-boot DATC + live OEM UI)')
+          write('AirStatusMonitor.java',s)
+          assert 'Thread.sleep(600)' not in load('SeatWidget.java')
+          assert 'WidgetTheme.dark(OverlayService.this)' in load('OverlayService.java')
+          assert 'setter.invoke(svc,7,value)' in load('ComfortSignals.java')
+          assert 'return purifier!=1?-1:confirmed==0||confirmed==1?confirmed:-1;' in load('AirState.java')
+          print('RC15 fast seat targets, bounded climate queue and boot event recovery applied')
+          PYCODE
+      - name: Apply RC17 OEM DATC air-state snapshot normalization only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          def load(n):return (base/n).read_text()
+          def write(n,s):(base/n).write_text(s)
+          def rep(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          # Source evidence: HKMC_Climate.odex NewClimateControl.dS uses ClimateManager.kD()==1;
+          # kD reads cache offset 0x144, populated by onDatcStatus via DatcStatus vtable 0x18.
+          # HKMC_TAppService.odex onDatcStatus explicitly labels vtable 0x18 getArClnIND().
+          write('AirDatcSnapshot.java','''package io.github.gen5w.climatemini;
+          final class AirDatcSnapshot {
+              // V039 observed: ArClnIND 2=ON, 1=OFF. OSD status is the reverse.
+              static int decode(int raw){return raw==2?1:raw==1?0:-1;}
+              static int toOemRaw(int raw){int state=decode(raw);return state==1?1:state==0?2:-1;}
+              static boolean accept(int next,int previous,long age,boolean liveEvent){
+                  return decode(next)>=0&&(!liveEvent||previous<0||toOemRaw(next)==previous||age>=1500L);
+              }
+          }
+          ''')
+          s=load('AirStatusMonitor.java')
+          s=rep(s,'private static long uiSequence;','private static long uiSequence;\n    private static int datcEpoch, lastSnapshotRaw=-999;')
+          s=rep(s,'static synchronized String source(){return source;}','''static synchronized String source(){return source;}
+              static synchronized int beginDatcListener(){lastSnapshotRaw=-999;return ++datcEpoch;}
+              static synchronized void endDatcListener(int epoch){
+                  if(epoch!=datcEpoch)return;
+                  ++datcEpoch;lastSnapshotRaw=-999;
+                  if(source.equals("oem_datc_snapshot")){raw=state=-1;source="unknown";lastEventAt=0;}
+              }
+              static synchronized void observeDatcSnapshot(Context c,int epoch,int next){
+                  if(!active||epoch!=datcEpoch)return;
+                  long now=System.currentTimeMillis();
+                  boolean changed=lastSnapshotRaw!=next;lastSnapshotRaw=next;
+                  boolean liveEvent=source.equals("oem_osd")||source.equals("oem_datc")||source.equals("oem_boot_datc");
+                  boolean accepted=AirDatcSnapshot.accept(next,raw,Math.max(0L,now-lastEventAt),liveEvent);
+                  if(accepted){
+                      int normalized=AirDatcSnapshot.toOemRaw(next);
+                      boolean log=changed||raw!=normalized||!source.equals("oem_datc_snapshot");
+                      // Preserve the live event timestamp/source if the snapshot agrees.
+                      if(!liveEvent||raw!=normalized)publish(generation,normalized,now,"oem_datc_snapshot");
+                      if(log)NavDiagnostics.record(c,"COMFORT AIR STATUS DATC_SNAPSHOT getArClnIND="+next+" normalizedOem="+normalized+" state="+state());
+                  }else if(changed)NavDiagnostics.record(c,"COMFORT AIR STATUS DATC_SNAPSHOT ignored getArClnIND="+next+" normalizedOem="+AirDatcSnapshot.toOemRaw(next)+" current="+raw+" source="+source);
+              }''')
+          s=rep(s,'static synchronized void stop(){active=false;++generation;++uiSequence;','static synchronized void stop(){active=false;++generation;++uiSequence;++datcEpoch;lastSnapshotRaw=-999;')
+          s=rep(s,'if(!valid(token)||seq!=uiSequence)return;','if(!valid(token)||seq!=uiSequence||source.equals("oem_datc_snapshot"))return;')
+          write('AirStatusMonitor.java',s)
+          s=load('ComfortSignals.java')
+          s=rep(s,'static void observeAir(Context c,Object status){}','''static void observeAir(Context c,Object status,int epoch){
+                  if(status==null)return;
+                  // Exact stock DatcStatus getter, not a guessed manager getter or symbol.
+                  Object value=get(status,"getArClnIND");
+                  AirStatusMonitor.observeDatcSnapshot(c,epoch,integer(value));
+              }''')
+          # Leave command guards, confirmed state resolution and PM display unchanged.
+          write('ComfortSignals.java',s)
+          s=load('DatcHeatStatusMonitor.java')
+          s=rep(s,'private boolean attached;','private boolean attached;\n    private int airEpoch=-1;')
+          s=rep(s,'void start(Context ignored) {\n        stop();','void start(Context ignored) {\n        stop();\n        final int airToken=AirStatusMonitor.beginDatcListener();\n        airEpoch=airToken;')
+          s=rep(s,'ComfortSignals.observeAir(ignored,status);','ComfortSignals.observeAir(ignored,status,airToken);')
+          s=rep(s,'@Override public void binderDied() { invalidate(); }','@Override public void binderDied() { AirStatusMonitor.endDatcListener(airToken); invalidate(); }')
+          s=rep(s,'Log.i(TAG, "Named DATC state listener attached (no control commands)");','Log.i(TAG, "Named DATC state listener attached (no control commands)");\n            NavDiagnostics.record(ignored,"COMFORT AIR DATC_SNAPSHOT listener attached; awaiting stock DatcStatus");')
+          s=rep(s,'Log.w(TAG, "getHeatOnOff listener unsupported on this firmware", t);','Log.w(TAG, "getHeatOnOff listener unsupported on this firmware", t);\n            NavDiagnostics.record(ignored,"COMFORT AIR DATC_SNAPSHOT listener attach failed "+t.getClass().getSimpleName());')
+          s=rep(s,'void stop() {','void stop() {\n        AirStatusMonitor.endDatcListener(airEpoch);airEpoch=-1;')
+          write('DatcHeatStatusMonitor.java',s)
+          assert 'setter.invoke(svc,7,value)' in load('ComfortSignals.java')
+          assert 'AirState.resolve(v[2],v[0],AirStatusMonitor.state())' in load('ComfortSignals.java')
+          print('RC17: normalize stock DatcStatus.getArClnIND into OEM event domain')
+          PYCODE
+      - name: Verify v2.0 release identity and restored diagnostic gate
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/io/github/gen5w/climatemini')
+          gradle=Path('app/build.gradle').read_text()
+          assert "versionName '2.0'" in gradle and 'versionCode 84' in gradle
+          assert 'io.github.gen5w.climatemini' in gradle
+          diag=(base/'DiagnosticActivity.java').read_text()
+          assert 'showPinGate();' in diag and 'unlocked=true;showDiagnostics();' not in diag
+          assert 'raw==2?1:raw==1?0:-1' in (base/'AirDatcSnapshot.java').read_text()
+          PYCODE
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        run: bash /tmp/comfort-sdk.sh
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Validate original certificate and configure signing
+        env:
+          CM_KEYSTORE_BASE64: ${{ secrets.CM_KEYSTORE_BASE64 }}
+          CM_KEYSTORE_PASSWORD: ${{ secrets.CM_KEYSTORE_PASSWORD }}
+        run: bash /tmp/comfort-sign.sh
+      - name: Verify original source invariants
+        run: bash /tmp/comfort-static.sh
+      - name: Replay original navigation regression tests
+        run: bash /tmp/comfort-regression.sh
+      - name: Test seat state decoding and stock cycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/comfort-tests
+          cat > /tmp/SeatCycleTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          public final class SeatCycleTest {
+            static void eq(int a,int b){if(a!=b)throw new AssertionError(a+" != "+b);}
+            public static void main(String[] args){
+              eq(SeatCycle.next(2,6,true),8);eq(SeatCycle.next(8,6,true),7);eq(SeatCycle.next(7,6,true),6);eq(SeatCycle.next(6,6,true),2);
+              eq(SeatCycle.next(2,6,false),5);eq(SeatCycle.next(5,6,false),4);eq(SeatCycle.next(4,6,false),3);eq(SeatCycle.next(3,6,false),2);
+              eq(SeatCycle.next(8,6,false),5);eq(SeatCycle.next(5,6,true),8);eq(SeatCycle.next(-1,6,true),-1);eq(SeatCycle.next(2,-1,true),-1);
+              eq(SeatCycle.next(2,1,false),-1);eq(SeatCycle.next(8,5,true),6);eq(SeatCycle.next(5,5,false),3);
+              eq(SeatCycle.level(8,true),3);eq(SeatCycle.level(5,true),0);eq(SeatCycle.level(5,false),3);eq(SeatCycle.level(8,false),0);eq(SeatCycle.level(-1,true),-1);
+            }
+          }
+          JAVA
+          javac -d /tmp/comfort-tests app/src/main/java/io/github/gen5w/climatemini/SeatCycle.java /tmp/SeatCycleTest.java
+          java -cp /tmp/comfort-tests io.github.gen5w.climatemini.SeatCycleTest
+          cat > /tmp/AirStateTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class AirStateTest {
+              static void eq(int a,int b){if(a!=b)throw new AssertionError(a+" != "+b);}
+              public static void main(String[] args){eq(AirState.fromSymbol(3),0);eq(AirState.fromSymbol(4),1);eq(AirState.resolve(1,4,1),1);eq(AirState.resolve(1,3,1),1);eq(AirState.command(AirState.resolve(1,3,1)),0);eq(AirState.resolve(1,3,0),0);eq(AirState.resolve(1,4,0),0);eq(AirState.resolve(1,3,-1),-1);eq(AirState.resolve(1,4,-1),-1);eq(AirState.resolve(0,4,1),-1);eq(AirState.fromSymbol(-1),-1);eq(AirState.fromSymbol(0),-1);eq(AirState.fromSymbol(1),-1);eq(AirState.fromSymbol(2),-1);eq(AirState.fromSymbol(5),-1);eq(AirState.command(AirState.fromSymbol(3)),1);eq(AirState.command(AirState.fromSymbol(4)),0);eq(AirState.command(AirState.fromSymbol(-1)),-1);eq(AirState.command(AirState.fromOemStatus(2)),1);eq(AirState.command(AirState.fromOemStatus(1)),0);eq(AirState.fromOemStatus(0),-1);eq(AirState.fromOemStatus(-1),-1);eq(AirState.grade(2),1);eq(AirState.grade(3),2);eq(AirState.grade(4),3);eq(AirState.grade(5),4);eq(AirState.grade(1),-1);eq(AirState.grade(0),-1);eq(AirState.displayedGrade(1,3),3);eq(AirState.displayedGrade(0,3),-1);eq(AirState.displayedState(1,0),0);eq(AirState.displayedState(1,1),1);eq(AirState.displayedState(1,-1),-1);eq(AirState.displayedState(0,1),0);}
+          }
+          JAVA
+          javac -d /tmp/comfort-tests app/src/main/java/io/github/gen5w/climatemini/AirState.java /tmp/AirStateTest.java
+          java -cp /tmp/comfort-tests io.github.gen5w.climatemini.AirStateTest
+      - name: Test RC13 independent OEM observations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/comfort-air-tests
+          cat > /tmp/AirOemObservationTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class AirOemObservationTest {
+              static void check(boolean v){if(!v)throw new AssertionError();}
+              public static void main(String[] args){
+                  check(AirOemObservation.uiRaw("updateAirCleanButton() - [BLUE_COLOR, WODD_FIXED_ARROW, true]")==1);
+                  check(AirOemObservation.uiRaw("updateAirCleanButton() - [BLUE_COLOR, WODD_FIXED_ARROW, false]")==2);
+                  check(AirOemObservation.uiRaw("updateAirCleanButton() - [BLUE_COLOR, WOOD_ROTATING_ARROW, true]")==1);
+                  check(AirOemObservation.uiRaw("updateAirCleanButton()")==-1);
+                  check(!AirOemObservation.acceptUi(1000,1100,false));
+                  check(!AirOemObservation.acceptUi(1200,1000,true));
+                  check(AirOemObservation.acceptUi(2600,1000,true));
+                  check(AirOemObservation.acceptUi(1200,1000,false));
+                  check(AirOemObservation.fresh(1200,1300,1000));
+                  check(!AirOemObservation.fresh(900,1300,1000));
+                  check(AirState.resolve(1,3,1)==1&&AirState.resolve(1,3,-1)==-1);
+                  check(AirState.command(AirState.resolve(1,3,-1))==-1);
+                  check(AirState.resolve(1,4,0)==0);
+              }
+          }
+          JAVA
+          javac -d /tmp/comfort-air-tests app/src/main/java/io/github/gen5w/climatemini/AirOemObservation.java app/src/main/java/io/github/gen5w/climatemini/AirState.java /tmp/AirOemObservationTest.java
+          java -cp /tmp/comfort-air-tests io.github.gen5w.climatemini.AirOemObservationTest
+      - name: Test RC09 seat geometry and active stroke
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/comfort-style-tests
+          cat > /tmp/ComfortPresentationTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class ComfortPresentationTest {
+            static void eq(int a,int b){if(a!=b)throw new AssertionError(a+" != "+b);}
+            public static void main(String[] args){
+              eq(ComfortPresentation.stroke(true,1),4);eq(ComfortPresentation.stroke(true,2),4);
+              eq(ComfortPresentation.stroke(false,1),1);eq(ComfortPresentation.stroke(false,2),2);
+              eq(ComfortPresentation.x(false,1920,98,1807),1807);
+              eq(ComfortPresentation.x(true,1920,98,1807),1166);
+              eq(ComfortPresentation.x(false,1920,98,1807),1807);
+              eq(ComfortPresentation.x(true,1920,98,120),120);
+              eq(ComfortPresentation.x(true,1920,374,1600),890);
+              eq(ComfortPresentation.x(true,1920,98,-5),0);
+              eq(ComfortPresentation.x(false,1920,98,2000),1822);
+            }
+          }
+          JAVA
+          javac -d /tmp/comfort-style-tests app/src/main/java/io/github/gen5w/climatemini/ComfortPresentation.java /tmp/ComfortPresentationTest.java
+          java -cp /tmp/comfort-style-tests io.github.gen5w.climatemini.ComfortPresentationTest
+      - name: Test optional split layout and collision avoidance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/comfort-split-tests
+          cat > /tmp/SplitLayoutTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class SplitLayoutTest {
+           static void check(boolean b){if(!b)throw new AssertionError();}
+           public static void main(String[] args){
+            SplitLayoutPolicy.Box[] n={new SplitLayoutPolicy.Box(800,600,538,76),new SplitLayoutPolicy.Box(120,450,98,150),new SplitLayoutPolicy.Box(1800,450,98,150)};
+            SplitLayoutPolicy.Box[] a=SplitLayoutPolicy.arrange(true,true,1920,720,n);
+            check(a[0].x==726);check(a[1]==n[1]);check(a[2].x==1166);check(!SplitLayoutPolicy.intersects(a[0],a[2]));
+            check(SplitLayoutPolicy.arrange(false,true,1920,720,n)[0]==n[0]);check(SplitLayoutPolicy.arrange(true,false,1920,720,n)[2]==n[2]);
+            SplitLayoutPolicy.Box[] collision={new SplitLayoutPolicy.Box(1050,450,98,150),new SplitLayoutPolicy.Box(1800,450,200,150),new SplitLayoutPolicy.Box(1800,450,98,150)};
+            a=SplitLayoutPolicy.arrange(true,true,1920,720,collision);check(a[0]==collision[0]);for(int i=0;i<a.length;i++){check(a[i].x+a[i].w<=1264);for(int j=0;j<i;j++)check(!SplitLayoutPolicy.intersects(a[i],a[j]));}
+           }
+          }
+          JAVA
+          javac -d /tmp/comfort-split-tests app/src/main/java/io/github/gen5w/climatemini/{ComfortPresentation,SplitLayoutPolicy}.java /tmp/SplitLayoutTest.java
+          java -cp /tmp/comfort-split-tests io.github.gen5w.climatemini.SplitLayoutTest
+      - name: Test drag hit testing and independent dismissal
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/comfort-drag-tests
+          cat > /tmp/DragDropPolicyTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class DragDropPolicyTest {
+              static void check(boolean b){if(!b)throw new AssertionError();}
+              public static void main(String[] args){
+                  check(DragDropPolicy.contains(790,634,790,634,340,74));
+                  check(DragDropPolicy.contains(1129.9f,707.9f,790,634,340,74));
+                  check(!DragDropPolicy.contains(1130,650,790,634,340,74));
+                  check(!DragDropPolicy.contains(789.9f,650,790,634,340,74));
+                  check(!DragDropPolicy.contains(900,708,790,634,340,74));
+                  check(!DragDropPolicy.contains(900,650,790,634,0,74));
+                  check(DragDropPolicy.close(true,true,true));
+                  check(!DragDropPolicy.close(false,true,true));
+                  check(!DragDropPolicy.close(true,false,true));
+                  check(!DragDropPolicy.close(true,true,false));
+                  check(DragDropPolicy.seatPreference(0).equals("seat_widget_enabled"));
+                  check(DragDropPolicy.seatPreference(1).equals("seat_panel_1"));
+                  check(DragDropPolicy.seatPreference(2).equals("seat_panel_2"));
+              }
+          }
+          JAVA
+          javac -d /tmp/comfort-drag-tests app/src/main/java/io/github/gen5w/climatemini/DragDropPolicy.java /tmp/DragDropPolicyTest.java
+          java -cp /tmp/comfort-drag-tests io.github.gen5w.climatemini.DragDropPolicyTest
+      - name: Test RC14 seat layout and theme policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/SeatThemePolicyTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          public final class SeatThemePolicyTest {
+              static void check(boolean v){if(!v)throw new AssertionError();}
+              public static void main(String[] args){
+                  check(SeatLayoutPolicy.enabledDefault());check(!SeatLayoutPolicy.splitDefault());
+                  check(SeatLayoutPolicy.mode(0,-1,false,false)==2);
+                  check(SeatLayoutPolicy.mode(0,-1,true,false)==0);
+                  check(SeatLayoutPolicy.mode(0,-1,true,true)==1);
+                  check(SeatLayoutPolicy.mode(0,2,true,false)==2);
+                  check(SeatLayoutPolicy.mode(1,2,false,true)==1);
+                  check(SeatLayoutPolicy.mode(2,2,true,false)==0);
+                  check(SeatLayoutPolicy.key(2).equals("q"));
+                  int[] a=SeatLayoutPolicy.squareDefault();check(a[0]==0&&a[1]==2&&a[2]==1&&a[3]==3);
+                  check(SeatLayoutPolicy.WIDTH==10+2*88+12&&SeatLayoutPolicy.HEIGHT==10+2*70);
+                  check(ThemePalette.dark(0,0x20));check(!ThemePalette.dark(0,0x10));check(ThemePalette.dark(0,0));
+                  check(!ThemePalette.dark(1,0x20));check(ThemePalette.dark(2,0x10));
+                  check(ThemePalette.accent(0xff35b9f3,true)==0xff35b9f3);
+                  check(ThemePalette.accent(0xff35b9f3,false)==0xff1f6f91);
+                  check(ThemePalette.tile(0xff443125,0xffff9960,true,true)==0xff443125);
+                  check(ThemePalette.tile(0xff443125,0xffff9960,true,false)==0xffffecE2);
+                  check(ThemePalette.tile(0xff292d34,0xff9199a4,false,false)==0xffe3e7eb);
+                  check(ThemePalette.label(0xffd7d9de,false)==0xff263442);
+                  System.out.println("RC14 layout and theme policy OK");
+              }
+          }
+          JAVA
+          javac -d /tmp/rc14-policy-tests app/src/main/java/io/github/gen5w/climatemini/SeatLayoutPolicy.java app/src/main/java/io/github/gen5w/climatemini/ThemePalette.java /tmp/SeatThemePolicyTest.java
+          java -cp /tmp/rc14-policy-tests io.github.gen5w.climatemini.SeatThemePolicyTest
+      - name: Test RC15 fast seat, climate queue and boot evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc15-tests
+          cat >/tmp/Rc15PolicyTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class Rc15PolicyTest {
+              static void eq(int x,int y){if(x!=y)throw new AssertionError(x+" != "+y);}
+              static void ok(boolean v){if(!v)throw new AssertionError();}
+              public static void main(String[] args){
+                  eq(SeatFastPolicy.next(2,-1,6,0),8);
+                  eq(SeatFastPolicy.next(2,8,6,0),7);
+                  eq(SeatFastPolicy.next(2,7,6,0),6);
+                  eq(SeatFastPolicy.next(2,6,6,0),2);
+                  eq(SeatFastPolicy.next(8,-1,6,2),5);
+                  eq(SeatFastPolicy.next(8,5,6,2),4);
+                  eq(SeatFastPolicy.next(8,4,6,2),3);
+                  eq(SeatFastPolicy.next(8,3,6,2),2);
+                  eq(SeatFastPolicy.next(2,-1,5,1),8);
+                  eq(SeatFastPolicy.next(2,8,5,1),6);
+                  eq(SeatFastPolicy.next(-1,-1,6,1),-1);
+                  ok(!SeatFastPolicy.validTarget(2,-1));ok(!SeatFastPolicy.validTarget(7,5));ok(!SeatFastPolicy.validTarget(5,1));ok(SeatFastPolicy.validTarget(5,6));ok(SeatFastPolicy.validTarget(2,6));
+                  ok(SeatFastPolicy.followUp(true,8,6));ok(!SeatFastPolicy.followUp(true,8,8));ok(!SeatFastPolicy.followUp(false,8,6));
+                  ClimateTapQueue q=new ClimateTapQueue();ok(q.add(0,100));ok(q.add(1,110));ok(q.add(4,120));ok(q.add(5,130));ok(!q.add(0,140));eq(q.poll(150).id,0);eq(q.poll(160).id,1);ok(q.empty(2300));ok(q.add(2,2400));q.clear();ok(q.empty(2401));
+                  long boot=AirBootEvidence.bootWall(1000000,20000);ok(boot==980000);ok(AirBootEvidence.accept(990000,1000000,999000,boot,true));ok(!AirBootEvidence.accept(979999,1000000,999000,boot,true));ok(!AirBootEvidence.accept(990000,1000000,999000,boot,false));ok(!AirBootEvidence.accept(1002000,1000000,999000,boot,true));ok(!AirBootEvidence.accept(500000,1000000,999000,400000,true));ok(AirBootEvidence.accept(999500,1000000,999000,boot,false));
+                  eq(AirState.resolve(1,3,-1),-1);eq(AirState.resolve(1,3,1),1);eq(AirState.resolve(1,4,0),0);
+                  System.out.println("RC15 fast seat, queue, boot evidence policy OK");
+              }
+          }
+          JAVA
+          base=app/src/main/java/io/github/gen5w/climatemini
+          javac -d /tmp/rc15-tests "$base/SeatCycle.java" "$base/SeatFastPolicy.java" "$base/ClimateTapQueue.java" "$base/AirBootEvidence.java" "$base/AirState.java" /tmp/Rc15PolicyTest.java
+          java -cp /tmp/rc15-tests io.github.gen5w.climatemini.Rc15PolicyTest
+      - name: Test RC17 DATC snapshot decode and conflict policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=app/src/main/java/io/github/gen5w/climatemini
+          mkdir -p /tmp/rc17-tests
+          cat >/tmp/AirDatcSnapshotTest.java <<'JAVA'
+          package io.github.gen5w.climatemini;
+          final class AirDatcSnapshotTest {
+           static void check(boolean b){if(!b)throw new AssertionError();}
+           public static void main(String[] a){
+            check(AirDatcSnapshot.decode(1)==0);check(AirDatcSnapshot.decode(2)==1);
+            check(AirDatcSnapshot.decode(0)==-1);check(AirDatcSnapshot.decode(3)==-1);check(AirDatcSnapshot.decode(-1)==-1);
+            check(AirDatcSnapshot.accept(1,-1,0,false));check(AirDatcSnapshot.accept(2,-1,0,false));
+            check(!AirDatcSnapshot.accept(1,1,100,true));check(AirDatcSnapshot.accept(1,1,1500,true));
+            check(AirDatcSnapshot.accept(2,1,100,true));check(AirDatcSnapshot.accept(1,2,100,true));check(!AirDatcSnapshot.accept(0,1,10000,false));
+            check(AirDatcSnapshot.toOemRaw(1)==2);check(AirDatcSnapshot.toOemRaw(2)==1);check(AirDatcSnapshot.toOemRaw(0)==-1);
+            // RC16 parked-car log at 02:24:41, 02:24:50, 02:25:04, 02:25:09.
+            int[] snapshots={1,2,1,2}, events={2,1,2,1};
+            for(int i=0;i<snapshots.length;i++){
+             check(AirDatcSnapshot.decode(snapshots[i])==AirState.fromOemStatus(events[i]));
+             check(AirDatcSnapshot.accept(snapshots[i],events[i],0,true));
+             check(AirDatcSnapshot.toOemRaw(snapshots[i])==events[i]);
+            }
+            check(AirState.command(AirDatcSnapshot.decode(2))==0);
+            check(AirState.command(AirDatcSnapshot.decode(1))==1);
+            check(AirState.resolve(1,3,AirDatcSnapshot.decode(1))==0);
+            check(AirState.resolve(1,3,AirDatcSnapshot.decode(2))==1);
+            check(AirState.resolve(1,3,AirDatcSnapshot.decode(0))==-1);
+            System.out.println("RC17 stock DATC snapshot policy OK");
+           }
+          }
+          JAVA
+          javac -d /tmp/rc17-tests "$base/AirDatcSnapshot.java" "$base/AirState.java" /tmp/AirDatcSnapshotTest.java
+          java -cp /tmp/rc17-tests io.github.gen5w.climatemini.AirDatcSnapshotTest
+      - name: Compile fixed-signed v2.0 APK
+        env:
+          CM_KEYSTORE_PASSWORD: ${{ secrets.CM_KEYSTORE_PASSWORD }}
+        run: bash /tmp/comfort-compile.sh
+      - name: Verify signed v2.0 APK and create official IONIQ 5 and 6 packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          test -n "$SIGNER"
+          # Preserve cryptographic verification and the exact original signing identity.
+          # Current apksigner releases may describe signers by SDK range or scheme.
+          "$SIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | tee /tmp/cm-apk-certs.txt
+          python3 - <<'CERT'
+          import re
+          from pathlib import Path
+          EXPECTED='6b4307d09aa8b3ac572568cb6f363688e85bb4a60b5a91d657f1780d7e66c4ea'
+          def check_report(report):
+              counts=re.findall(r'^\s*Number of signers:\s*(\d+)\s*$',report,re.M|re.I)
+              if counts != ['1']:
+                  raise ValueError('Expected exactly one verified APK signer; observed '+repr(counts))
+              fingerprints=[]
+              for line in report.splitlines():
+                  m=re.fullmatch(r'\s*(.+?)\s+certificate SHA-256 digest:\s*(.*?)\s*',line,re.I)
+                  if not m: continue
+                  label,value=m.groups()
+                  if label.strip().lower().rstrip(':')=='source stamp signer': continue
+                  if not re.search(r'\bsigner\b',label,re.I):
+                      raise ValueError('Unrecognized certificate label: '+label)
+                  value=value.strip().replace(':','').lower()
+                  if not re.fullmatch(r'[0-9a-f]{64}',value):
+                      raise ValueError('Invalid signer certificate digest: '+repr(value))
+                  fingerprints.append(value)
+              if not fingerprints or set(fingerprints)!={EXPECTED}:
+                  raise ValueError('APK signing certificate missing or does not match original: '+repr(fingerprints))
+              return fingerprints
+          # Exercise both legacy and newer tool report formats, rejecting wrong/multiple/missing keys.
+          def report(*lines, count=1):
+              return 'Number of signers: '+str(count)+'\n'+'\n'.join(lines)
+          old='Signer #1 certificate SHA-256 digest: '+EXPECTED
+          ranged='Signer (minSdkVersion=24, maxSdkVersion=32) certificate SHA-256 digest: '+EXPECTED
+          scheme='V3.0 Signer: certificate SHA-256 digest: '+EXPECTED
+          stamp='Source Stamp Signer certificate SHA-256 digest: '+'a'*64
+          for fixture in (report(old),report(ranged),report(scheme),report(old,stamp),report(ranged,scheme),report(old.upper().replace('NUMBER OF SIGNERS','Number of signers'))):
+              check_report(fixture)
+          for fixture in (report(),report(stamp),report(old,count=2),report(old,scheme.replace(EXPECTED,'a'*64)),report(old.replace(EXPECTED,'a'*64)),report(old.replace(EXPECTED,'abcd'))):
+              try: check_report(fixture)
+              except ValueError: pass
+              else: raise AssertionError('Invalid signing report was accepted')
+          print('Certificate report fixtures passed (12)')
+          check_report(Path('/tmp/cm-apk-certs.txt').read_text())
+          print('Verified exact original single signing certificate: '+EXPECTED)
+          CERT
+          AAPT=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)
+          test -n "$AAPT"
+          "$AAPT" dump badging app/build/outputs/apk/release/app-release.apk > /tmp/cm-badging.txt
+          grep -F "package: name='io.github.gen5w.climatemini' versionCode='84' versionName='2.0'" /tmp/cm-badging.txt
+          python3 - <<'PYCODE'
+          import zipfile,io,hashlib,configparser
+          from pathlib import Path
+          apk=Path('app/build/outputs/apk/release/app-release.apk').read_bytes()
+          assert len(apk)>1000 and zipfile.is_zipfile(io.BytesIO(apk))
+          filename='Gen5W-Climate-Mini-v2.0.apk'
+          meta="""[nemesis]
+          version=1.1
+          id=gen5w.climate.mini
+          name=Gen5W Climate Mini
+          type=application
+          package-version=2.0.0.84
+          short-desc=Climate Mini 2.0 - IONIQ 5/6 Gen5W
+          detailed-desc=Climate, air cleaning, steering/seat heating and ventilation widgets, day/night themes. Korean IONIQ 5 V039 RC17 tested. Early IONIQ 6: earlier-version user report; v2.0 features unverified. Not for ccNC. Install while parked.
+          os=NEEV.KOR.0000.V039.*,CEEV.KOR.0000.V039.*
+          models=neev_kr,ceev_kr
+          postinstall=scripts/post.sh
+
+          [app.0]
+          kind=apk
+          path=app/Gen5W-Climate-Mini-v2.0.apk
+          package=io.github.gen5w.climatemini
+          component=io.github.gen5w.climatemini/io.github.gen5w.climatemini.MainActivity
+          """
+          cfg=configparser.ConfigParser(interpolation=None);cfg.read_string(meta)
+          assert cfg['nemesis']['package-version']=='2.0.0.84'
+          assert cfg['nemesis']['os']=='NEEV.KOR.0000.V039.*,CEEV.KOR.0000.V039.*'
+          assert cfg['nemesis']['models']=='neev_kr,ceev_kr'
+          assert cfg['nemesis']['id']=='gen5w.climate.mini'
+          assert cfg['app.0']['package']=='io.github.gen5w.climatemini'
+          assert cfg['app.0']['path']=='app/'+filename
+          from fnmatch import fnmatchcase
+          def verdict(os_id, model):
+              if any(fnmatchcase(os_id,p) for p in cfg['nemesis']['os'].split(',')): return 'full'
+              if any(fnmatchcase(model,p) for p in cfg['nemesis']['models'].split(',')): return 'partial'
+              return 'incompatible'
+          assert verdict('NEEV.KOR.0000.V039.001.260902','neev_kr')=='full'
+          assert verdict('CEEV.KOR.0000.V039.001.260902','ceev_kr')=='full'
+          assert verdict('CEEV.KOR.0000.V039.001.260902','unknown')=='full'
+          assert verdict('NEEV.KOR.0000.V038.001.250101','neev_kr')=='partial'
+          assert verdict('CEEV.KOR.0000.V038.001.250101','ceev_kr')=='partial'
+          assert verdict('CVEV.KOR.0000.V039.001.260902','cvev_kr')=='incompatible'
+          assert verdict('NEEVPE.KOR.ccNC.001','neevpe_kr')=='incompatible'
+          assert verdict('NEEV.USA.0000.V039.001.260902','neev_us')=='incompatible'
+          print('Compatibility fixture checks passed (8; identical filters to v1.0.2)')
+          assert len(cfg['nemesis']['short-desc'])<=64 and len(cfg['nemesis']['detailed-desc'])<=256
+          # Only a service restore, no automatic climate or seat command. Existing OFF preferences
+          # are respected by the service if NEMESIS retains app data across the update.
+          post="""#!/system/bin/sh
+          # READ_LOGS is already declared; request it for this app only.
+          /system/bin/pm grant io.github.gen5w.climatemini android.permission.READ_LOGS 2>/dev/null || echo "Climate Mini READ_LOGS grant unavailable; using OEM OSD/fallback" >&2
+          /system/bin/am startservice --user 0 -a io.github.gen5w.climatemini.RESTORE -n io.github.gen5w.climatemini/.OverlayService || /system/bin/am startservice -a io.github.gen5w.climatemini.RESTORE -n io.github.gen5w.climatemini/.OverlayService
+          rc=$?
+          if [ "$rc" -ne 0 ]; then echo "Climate Mini service restore failed: $rc" >&2; fi
+          exit 0
+          """
+          inner=io.BytesIO()
+          with zipfile.ZipFile(inner,'w',zipfile.ZIP_DEFLATED) as z:
+              z.writestr('NEMESIS.data',meta);z.writestr('app/'+filename,apk)
+              hook=zipfile.ZipInfo('scripts/post.sh');hook.create_system=3;hook.external_attr=0o100755<<16;hook.compress_type=zipfile.ZIP_DEFLATED;z.writestr(hook,post)
+          with zipfile.ZipFile(io.BytesIO(inner.getvalue())) as z:
+              assert z.testzip() is None and set(z.namelist())=={'NEMESIS.data','app/'+filename,'scripts/post.sh'}
+          Path('gen5w.climate.mini.zip').write_bytes(inner.getvalue())
+          Path(filename).write_bytes(apk)
+          # USB descriptor is distinct from the application descriptor inside the package.
+          usb_meta='[nemesis]\nversion=1.0\ntype=install\npath=packages/gen5w.climate.mini.zip\n'
+          usb_name='Gen5W-Climate-Mini-v2.0-NEMESIS-USB.zip'
+          with zipfile.ZipFile(usb_name,'w',zipfile.ZIP_DEFLATED) as z:
+              z.writestr('NEMESIS.data',usb_meta)
+              z.writestr('packages/gen5w.climate.mini.zip',inner.getvalue())
+              z.writestr('README.txt','Gen5W Climate Mini v2.0. Extract once to USB root. Install while parked. Korean IONIQ 5 V039 RC17 tested; IONIQ 6 new features unverified. Same signing key required for in-place update.\n')
+          with zipfile.ZipFile(usb_name) as z:
+              assert z.testzip() is None
+              assert set(z.namelist())=={'NEMESIS.data','packages/gen5w.climate.mini.zip','README.txt'}
+              assert z.read('packages/gen5w.climate.mini.zip')==Path('gen5w.climate.mini.zip').read_bytes()
+              usb_cfg=configparser.ConfigParser(interpolation=None);usb_cfg.read_string(z.read('NEMESIS.data').decode('ascii'))
+              assert usb_cfg['nemesis']['type']=='install' and usb_cfg['nemesis']['version']=='1.0'
+              with zipfile.ZipFile(io.BytesIO(z.read(usb_cfg['nemesis']['path']))) as pkg:
+                  assert pkg.testzip() is None
+                  assert pkg.read('NEMESIS.data')==meta.encode()
+                  assert pkg.read('app/'+filename)==apk
+                  assert pkg.read('scripts/post.sh')==post.encode()
+          print('APK SHA256',hashlib.sha256(apk).hexdigest())
+          PYCODE
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClimateMini-v2.0-release
+          path: |
+            Gen5W-Climate-Mini-v2.0.apk
+            gen5w.climate.mini.zip
+            Gen5W-Climate-Mini-v2.0-NEMESIS-USB.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Create draft release (official repository main only)
+        if: github.repository == 'yong1045-code/gen5w-climate-mini' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.CM_RELEASE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/climate-v20-release-notes.md <<'NOTES'
+          ## Gen5W Climate Mini v2.0
+          RC17 안정화 기능을 기반으로 한 주요 업데이트입니다.
+          - 공기청정 ON/OFF 및 공기질 색상, 재부팅 초기 순정 DATC 상태 동기화
+          - 운전석/조수석 열선 및 통풍시트 단계 제어, 빠른 연속 터치
+          - 가로/세로/정사각형 및 좌우 분리형 시트 위젯
+          - 주야간 자동 테마, 분할화면 자동 이동 및 위치 복원
+          - 위젯 버튼 선택/순서 변경/드래그/닫기/기본값 복원
+          - 기존 공조, 핸들열선, 지도 자동 숨김/복귀 유지
+          
+          한국형 아이오닉 5 Gen5W V039에서 RC17 실차 검증 완료. 아이오닉 6 초기형은 이전 버전 사용자 제보만 있으며 v2.0 신규 기능은 미검증입니다. ccNC 미지원. 설치 및 확인은 정차 상태에서 진행하세요.
+          기존 APK 서명과 패키지 ID를 유지합니다. USB ZIP은 한 번 압축 해제한 뒤 NEMESIS.data 및 packages/를 USB 최상위에 둡니다.
+          
+          Major update based on the vehicle-tested RC17: air-cleaning state sync after reboot, heated/ventilated seat controls, fast taps, combined/split layouts, day/night themes, split-screen repositioning and retained navigation-aware visibility. Korean IONIQ 5 V039 tested on RC17; new IONIQ 6 functions not yet verified. Not for ccNC. Install while parked.
+          NOTES
+          gh release create v2.0 --draft --target "$GITHUB_SHA" --title "Gen5W Climate Mini v2.0" --notes-file /tmp/climate-v20-release-notes.md \
+            Gen5W-Climate-Mini-v2.0.apk gen5w.climate.mini.zip Gen5W-Climate-Mini-v2.0-NEMESIS-USB.zip
