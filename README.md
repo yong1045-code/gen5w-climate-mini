@@ -1,4 +1,4 @@
-# Gen5W Climate Mini v2.0
+# Gen5W Climate Mini v2.1
 
 **지도 화면을 벗어나지 않고, 공조부터 공기청정·핸들열선·열선 및 통풍시트까지.**
 
