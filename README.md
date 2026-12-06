@@ -1,8 +1,8 @@
-# Gen5W Climate Mini v2.1
+# Gen5W Climate Mini
 
 **지도 화면을 벗어나지 않고, 공조부터 공기청정·핸들열선·열선 및 통풍시트까지.**
 
-![Version](https://img.shields.io/badge/Version-2.0-087e9f) ![Platform](https://img.shields.io/badge/Platform-Gen5W-374151) ![NEMESIS](https://img.shields.io/badge/Requires-NEMESIS-087e9f)
+![Platform](https://img.shields.io/badge/Platform-Gen5W-374151) ![NEMESIS](https://img.shields.io/badge/Requires-NEMESIS-087e9f)
 
 [최신 버전 다운로드](https://github.com/yong1045-code/gen5w-climate-mini/releases/latest) · [NEMESIS](https://github.com/xwtk/hmg_nemesis) · [English](#english)
 
@@ -194,7 +194,7 @@ Gen5W Climate Mini는 현대 아이오닉 5·아이오닉 6 초기형의 Gen5W �
 | 기타 Gen5W 차량 및 펌웨어 | 호환성 확인 필요 |
 | ccNC 인포테인먼트 | 지원하지 않음 |
 
-지원 대상 펌웨어는 `NEEV.KOR.0000.V039.*` 및 `CEEV.KOR.0000.V039.*` 계열입니다. 아이오닉 6의 v2.0 전체 기능은 아직 확인되지 않았으며, 스토어의 호환성 표시는 모든 기능의 작동을 보장하지 않습니다. 차량에 장착된 기능과 펌웨어에 따라 사용할 수 있는 버튼이나 작동 단계가 다를 수 있습니다.
+지원 대상 펌웨어는 `NEEV.KOR.0000.V039.*` 및 `CEEV.KOR.0000.V039.*` 계열입니다. 아이오닉 6의 모든 기능이 실차에서 확인된 것은 아니며, 스토어의 호환성 표시는 모든 기능의 작동을 보장하지 않습니다. 차량에 장착된 기능과 펌웨어에 따라 사용할 수 있는 버튼이나 작동 단계가 다를 수 있습니다.
 
 ## 8. 자주 묻는 질문
 
@@ -216,7 +216,7 @@ Gen5W Climate Mini는 현대 아이오닉 5·아이오닉 6 초기형의 Gen5W �
 
 ## English
 
-### Gen5W Climate Mini v2.0
+### Gen5W Climate Mini
 
 Climate, air cleaning, steering-wheel heating and heated/ventilated seat controls — directly on the original Gen5W navigation map.
 
@@ -312,7 +312,7 @@ Updates signed with the same key can be installed over the existing app without 
 | Other Gen5W vehicles and firmware | Compatibility requires confirmation |
 | ccNC infotainment | Not supported |
 
-Supported firmware families: `NEEV.KOR.0000.V039.*` and `CEEV.KOR.0000.V039.*`. Not all v2.0 functions have been confirmed on IONIQ 6. Store compatibility does not guarantee that every feature works; available controls and levels depend on the vehicle's equipment and firmware.
+Supported firmware families: `NEEV.KOR.0000.V039.*` and `CEEV.KOR.0000.V039.*`. Not all functions have been confirmed in-vehicle on IONIQ 6. Store compatibility does not guarantee that every feature works; available controls and levels depend on the vehicle's equipment and firmware.
 
 ### 8. Frequently asked questions
 
