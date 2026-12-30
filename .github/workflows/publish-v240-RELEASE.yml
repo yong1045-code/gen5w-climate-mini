@@ -1,0 +1,102 @@
+name: Publish verified Climate Mini v2.4 release
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v240-RELEASE.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: climate-mini-publish-v240
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'yong1045-code/gen5w-climate-mini' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm previously successful official build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52756919639" > /tmp/cm-v240-build.json
+          jq -e '.conclusion == "success" and .head_sha == "bc47715c9a8db9584d80d262a31fed4d7e797c50"' /tmp/cm-v240-build.json
+      - name: Download exact verified v2.4 artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: yong1045-code/gen5w-climate-mini
+          run-id: 52756919639
+          name: ClimateMini-v2.4-Release
+          path: release-assets
+      - name: Verify all three original build assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test "$(find . -type f | wc -l)" -eq 3
+          sha256sum -c <<'HASHES'
+          b43d1f253315c015de75204259e4b152852af765a937b05af874aaeeca5379aa  Gen5W-Climate-Mini-v2.4-NEMESIS-USB.zip
+          7977ab0936f6f1ad5cd0b3af2bc245def64adc7a20a86a5815f5db840360669f  Gen5W-Climate-Mini-v2.4.apk
+          ac9b85e97a68179b11dfe0216412ba8b108656d2b38b0f12868f95981d992134  gen5w.climate.mini.zip
+          HASHES
+          python3 - <<'PY'
+          import zipfile, configparser, io
+          from pathlib import Path
+          apk = Path('Gen5W-Climate-Mini-v2.4.apk').read_bytes()
+          pkg = Path('gen5w.climate.mini.zip').read_bytes()
+          with zipfile.ZipFile(io.BytesIO(pkg)) as z:
+              assert z.testzip() is None
+              c = configparser.ConfigParser()
+              c.read_string(z.read('NEMESIS.data').decode())
+              assert c['nemesis']['package-version'] == '2.4.0.118'
+              assert c['nemesis']['id'] == 'gen5w.climate.mini'
+              assert z.read(c['app.0']['path']) == apk
+          with zipfile.ZipFile('Gen5W-Climate-Mini-v2.4-NEMESIS-USB.zip') as z:
+              assert z.testzip() is None
+              assert z.read('packages/gen5w.climate.mini.zip') == pkg
+          PY
+      - name: Create and verify release before publishing
+        env:
+          GH_TOKEN: ${{ secrets.CM_RELEASE_TOKEN || github.token }}
+          GH_REPO: yong1045-code/gen5w-climate-mini
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >/tmp/v240-notes.md <<'NOTES'
+          ## Gen5W Climate Mini v2.4
+          - 사용자 인터페이스(UI) 개선
+          - 핸들 열선 자동 유지 기능 추가 (자동 재켜기 횟수 설정 및 재켜기 취소 지원)
+
+          한국형 아이오닉 5·6 Gen5W V039/V040용. ccNC 미지원. Apple CarPlay 실차 검증 전. 정차 상태에서 설치 및 설정하세요.
+          핸들 열선 자동 유지는 선택 기능입니다. 차량 보호 목적 종료와 일반 종료를 완전히 구분하지 못할 수 있으므로 이상이 느껴지면 자동 유지 기능을 꺼 주세요.
+
+          기존 APK 서명 및 패키지 ID 유지. USB ZIP은 한 번 압축 해제한 뒤 NEMESIS.data 및 packages/를 USB 최상위에 둡니다.
+          NOTES
+          if gh release view v2.4 --json isDraft,targetCommitish,assets > /tmp/v240-release-before.json 2>/tmp/v240-release-view-error; then
+            echo 'Existing v2.4 release found; check exact target and assets before proceeding.'
+          else
+            gh release create v2.4 --draft --target bc47715c9a8db9584d80d262a31fed4d7e797c50 --title "Gen5W Climate Mini v2.4" --notes-file /tmp/v240-notes.md \
+              release-assets/Gen5W-Climate-Mini-v2.4.apk release-assets/gen5w.climate.mini.zip release-assets/Gen5W-Climate-Mini-v2.4-NEMESIS-USB.zip
+          fi
+          gh release view v2.4 --json isDraft,targetCommitish,assets > /tmp/v240-release.json
+          python3 - <<'PY'
+          import json, pathlib
+          x=json.loads(pathlib.Path('/tmp/v240-release.json').read_text())
+          assert x['targetCommitish'] == 'bc47715c9a8db9584d80d262a31fed4d7e797c50'
+          actual={a['name']:a['size'] for a in x['assets']}
+          expected={p.name:p.stat().st_size for p in pathlib.Path('release-assets').iterdir() if p.is_file()}
+          assert actual == expected, (actual,expected)
+          print('All three uploaded release assets match expected names and sizes.')
+          PY
+          # Download from the draft itself and compare all bytes before it becomes public.
+          mkdir /tmp/v240-release-download
+          gh release download v2.4 --dir /tmp/v240-release-download
+          for f in release-assets/*; do cmp "$f" "/tmp/v240-release-download/$(basename "$f")"; done
+          if jq -e '.isDraft' /tmp/v240-release.json >/dev/null; then
+            gh release edit v2.4 --draft=false --latest
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' | grep -Fx v2.4
+          gh release view v2.4 --json url,isDraft,tagName,assets
